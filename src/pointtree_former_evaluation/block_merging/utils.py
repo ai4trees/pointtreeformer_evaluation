@@ -69,7 +69,7 @@ def load_tile_centers(tile_paths: list[Path]) -> dict[Path, np.ndarray]:
         center_path = tile_path.with_name(tile_path.name.replace("tile_", "center_", 1))
         if not center_path.exists():
             raise ValueError(f"Cannot find tile center for {tile_path}.")
-        center_point_cloud = read(center_path, columns=["x", "y"])
+        center_point_cloud = read(center_path)[["x", "y"]]
         tile_centers[tile_path] = center_point_cloud[["x", "y"]].to_numpy(dtype=np.float64).reshape(2)
     return tile_centers
 
