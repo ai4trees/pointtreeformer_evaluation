@@ -568,7 +568,7 @@ def compute_metrics_from_merged_outputs(
                         "config_name": group_output_dir.name,
                         "prediction_paths": prediction_paths,
                         "per_file_cache_path": group_output_dir / "metrics_per_file.csv",
-                        "total_cache_path":group_output_dir / "metrics_total.csv",
+                        "total_cache_path": group_output_dir / "metrics_total.csv",
                         "scene_point_cloud_folder": scene_point_cloud_folder,
                         "target_file_suffix": target_file_suffix,
                         "full_point_cloud_instance_target_column": full_point_cloud_instance_target_column,
