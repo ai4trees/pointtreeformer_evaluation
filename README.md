@@ -1,2 +1,1 @@
-# pointtree_former_evaluation
-Evaluation code for PointTreeFormer paper
+# Evaluation code for PointTreeFormer

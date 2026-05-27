@@ -1,0 +1,793 @@
+"""Evaluation helpers for merging tiled predictions back into scene-level point clouds."""
+
+from __future__ import annotations
+
+__all__ = [
+    "aggregate_metric_rows",
+    "build_input_configs",
+    "compute_metrics_from_merged_outputs",
+    "evaluate_tile_merging_sweep",
+    "merge_tiles_for_scene_point_cloud",
+]
+
+import multiprocessing as mp
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any, Iterable, Optional, Union
+
+import numpy as np
+import pandas as pd
+from pointtorch import read
+from pointtorch.operations.numpy import make_labels_consecutive
+import torch
+
+from pointtorch_dev.models.tile_mergers import (
+    DefaultTileMerger,
+    ForAiNetOverlapBasedTileMerger,
+    GroundTruthBasedTileMerger,
+    OverlapBasedTileMerger,
+)
+
+from ..metrics import create_metrics, metric_columns as evaluation_metric_columns
+from .tile_mergers import create_tile_merger
+from .utils import (
+    get_scene_point_cloud_path,
+    get_tile_paths,
+    load_tile_centers,
+    merged_output_path,
+    save_merged_point_cloud,
+    tile_grid_index,
+)
+
+
+def _unique_tile_input_names(paths: list[Path]) -> list[str]:
+    """Create minimal unique names from a list of tile-input folder paths."""
+
+    path_parts = [path.parts for path in paths]
+    max_depth = max(len(parts) for parts in path_parts)
+
+    for suffix_length in range(1, max_depth + 1):
+        candidate_names = ["/".join(parts[-suffix_length:]) for parts in path_parts]
+        if len(candidate_names) == len(set(candidate_names)):
+            return candidate_names
+
+    return [str(path) for path in paths]
+
+
+def build_input_configs(
+    tile_input_folders: Iterable[Union[str, Path]],
+    tile_width: float,
+    tile_stride: float,
+) -> list[dict[str, Any]]:
+    """
+    Create tile-input configuration dictionaries from folder paths.
+
+    Args:
+        tile_input_folders: Iterable of folders containing per-scene tile subfolders.
+        tile_width: Optional tile width shared by all input folders.
+        tile_stride: Optional tile stride shared by all input folders.
+
+    Returns:
+        List of dictionaries containing at least :code:`"name"` and :code:`"tile_input_folder"`. If
+        :code:`tile_width` or :code:`tile_stride` are provided, they are added to every configuration as well.
+    """
+
+    paths = [Path(tile_input_folder) for tile_input_folder in tile_input_folders]
+    names = _unique_tile_input_names(paths)
+
+    input_configs = [{"name": name, "tile_input_folder": path} for name, path in zip(names, paths)]
+    for input_config in input_configs:
+        input_config["tile_width"] = tile_width
+        input_config["tile_stride"] = tile_stride
+
+    return input_configs
+
+
+def _overlap_only_metric_columns() -> tuple[str, ...]:
+    """Return the overlap-only metric column names."""
+
+    return tuple(f"overlap_only_{metric_name}" for metric_name in evaluation_metric_columns())
+
+
+def _normalize_target_labels(
+    labels: np.ndarray,
+    *,
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int] = None,
+) -> np.ndarray:
+    """Normalize target labels to consecutive instance IDs while preserving invalid and unlabeled labels."""
+
+    valid_mask = labels != invalid_instance_id
+    if unlabeled_instance_id is not None:
+        valid_mask = np.logical_and(valid_mask, labels != unlabeled_instance_id)
+
+    target_labels = labels.astype(np.int64, copy=True)
+    target_labels[valid_mask] = make_labels_consecutive(labels[valid_mask], start_id=0).astype(np.int64)
+    target_labels[labels == invalid_instance_id] = invalid_instance_id
+    if unlabeled_instance_id is not None:
+        target_labels[labels == unlabeled_instance_id] = unlabeled_instance_id
+
+    return target_labels
+
+
+def _neighbor_presence_per_tile(tile_paths: list[Path]) -> dict[Path, dict[str, bool]]:
+    """Infer whether each tile has left/right/bottom/top neighbors from tile indices in filenames."""
+
+    if not tile_paths:
+        return {}
+
+    tile_indices = {tile_path: tile_grid_index(tile_path) for tile_path in tile_paths}
+    present_indices = set(tile_indices.values())
+
+    neighbor_presence = {}
+    for tile_path, (tile_x, tile_y) in tile_indices.items():
+        neighbor_presence[tile_path] = {
+            "left": (tile_x - 1, tile_y) in present_indices,
+            "right": (tile_x + 1, tile_y) in present_indices,
+            "bottom": (tile_x, tile_y - 1) in present_indices,
+            "top": (tile_x, tile_y + 1) in present_indices,
+        }
+
+    return neighbor_presence
+
+
+def tile_overlap_mask(
+    tile: Any,
+    *,
+    tile_center: np.ndarray,
+    neighbor_presence: dict[str, bool],
+    tile_width: float,
+    tile_stride: float,
+) -> np.ndarray:
+    """Remove overlap flags on tile borders that do not have a neighboring tile."""
+
+    tile_is_in_overlap = tile["is_in_overlap"].to_numpy(dtype=bool)
+    if not tile_is_in_overlap.any():
+        return tile_is_in_overlap
+
+    overlap_radius = tile_stride - tile_width / 2
+    local_xy = tile[["x", "y"]].to_numpy(dtype=np.float64) - tile_center.reshape(1, 2)
+
+    side_masks = []
+    if neighbor_presence["left"]:
+        side_masks.append(local_xy[:, 0] <= -overlap_radius)
+    if neighbor_presence["right"]:
+        side_masks.append(local_xy[:, 0] >= overlap_radius)
+    if neighbor_presence["bottom"]:
+        side_masks.append(local_xy[:, 1] <= -overlap_radius)
+    if neighbor_presence["top"]:
+        side_masks.append(local_xy[:, 1] >= overlap_radius)
+
+    if not side_masks:
+        return np.zeros_like(tile_is_in_overlap, dtype=bool)
+
+    has_neighboring_side_overlap = np.logical_or.reduce(side_masks)
+    return np.logical_and(tile_is_in_overlap, has_neighboring_side_overlap)
+
+
+def merge_tiles_for_scene_point_cloud(
+    *,
+    tile_folder: Path,
+    merger: DefaultTileMerger | OverlapBasedTileMerger | ForAiNetOverlapBasedTileMerger | GroundTruthBasedTileMerger,
+    scene_point_cloud_folder: Path,
+    target_file_suffix: str,
+    full_point_cloud_instance_target_column: str,
+    instance_prediction_column: str,
+    tile_instance_target_column: str,
+    tile_indices_column: str,
+    tile_width: float,
+    tile_stride: float,
+    invalid_instance_id: int,
+    scene_point_cloud_invalid_instance_id: int = 0,
+    scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
+) -> tuple[np.ndarray, Any, np.ndarray]:
+    """
+    Merge the tiles for one scene-level point cloud into one instance prediction.
+
+    Args:
+        tile_folder: Folder containing the input tiles for one scene-level point cloud.
+        merger: Tile merger.
+        scene_point_cloud_folder: Folder containing the corresponding untiled scene-level point clouds.
+        target_file_suffix: Preferred suffix of target point cloud files.
+        full_point_cloud_instance_target_column: Instance target column in the scene-level target point cloud.
+        instance_prediction_column: Prediction column to read from each tile.
+        tile_instance_target_column: Optional tile-level target column that is forwarded to the merger when present.
+        tile_indices_column: Column containing the original point indices of each tile point in the scene-level point
+            cloud.
+        tile_width: Width of one tile in the scene coordinate system.
+        tile_stride: Stride between adjacent tile centers in the scene coordinate system.
+        invalid_instance_id: Instance ID used for points without a merged prediction.
+        scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point cloud that should be treated
+            as invalid while normalizing target labels.
+        scene_point_cloud_unlabeled_instance_id: Optional unlabeled instance ID in the scene-level target point cloud
+            that should be preserved while normalizing target labels.
+
+    Returns:
+        Tuple containing:
+        1. The merged predicted instance IDs for the scene-level point cloud.
+        2. The loaded scene-level point cloud object used as the output template.
+        3. Boolean mask indicating which full-cloud points lie in any tile overlap region.
+    """
+
+    scene_point_cloud_path = get_scene_point_cloud_path(tile_folder, scene_point_cloud_folder, target_file_suffix)
+    scene_point_cloud = read(scene_point_cloud_path, columns=["x", "y", "z", full_point_cloud_instance_target_column])
+    scene_point_cloud[full_point_cloud_instance_target_column] = _normalize_target_labels(
+        scene_point_cloud[full_point_cloud_instance_target_column].to_numpy(),
+        invalid_instance_id=scene_point_cloud_invalid_instance_id,
+        unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+    )
+
+    merged_instance_ids = np.full(len(scene_point_cloud), fill_value=invalid_instance_id, dtype=np.int64)
+    has_prediction = np.zeros(len(scene_point_cloud), dtype=bool)
+    is_in_overlap = np.zeros(len(scene_point_cloud), dtype=bool)
+    extra_state_arrays = {
+        key: np.zeros(len(scene_point_cloud), dtype=np.float32) for key in merger.additional_state_arrays()
+    }
+    tile_paths = get_tile_paths(tile_folder)
+    tile_centers = load_tile_centers(tile_paths)
+    neighbor_presence_per_tile = _neighbor_presence_per_tile(tile_paths)
+
+    for tile_path in tile_paths:
+        tile = read(tile_path)
+        point_indices = tile[tile_indices_column].to_numpy(dtype=np.int64)
+        tile_is_in_overlap = tile_overlap_mask(
+            tile,
+            tile_center=tile_centers[tile_path],
+            neighbor_presence=neighbor_presence_per_tile[tile_path],
+            tile_width=tile_width,
+            tile_stride=tile_stride,
+        )
+        is_in_overlap[point_indices] = np.logical_or(is_in_overlap[point_indices], tile_is_in_overlap)
+        tile_dict = {
+            "instance_segmentation": tile[instance_prediction_column].to_numpy(dtype=np.int64),
+            "indices": point_indices,
+            "is_in_overlap": np.logical_and(tile["is_in_overlap"].to_numpy(dtype=bool), has_prediction[point_indices]),
+        }
+        if tile_instance_target_column in tile.columns:
+            tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)
+
+        if "is_in_center" in tile.columns:
+            tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
+        if "is_in_buffer" in tile.columns:
+            tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)
+        if "is_in_center" not in tile_dict and "is_in_buffer" in tile_dict:
+            tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
+
+        for key in merger.additional_state_arrays():
+            if key in tile.columns:
+                tile_dict[key] = tile[key].to_numpy()
+
+        merger.merge_tiles(
+            "instance_segmentation",
+            merged_instance_ids,
+            tile_dict,
+            extra_state_arrays=extra_state_arrays,
+        )
+        has_prediction[point_indices] = True
+
+    if not has_prediction.all():
+        raise ValueError("Encountered incomplete prediction.")
+
+    return merged_instance_ids, scene_point_cloud, is_in_overlap
+
+
+def _get_instances_in_overlap(
+    prediction: np.ndarray,
+    target: np.ndarray,
+    is_in_overlap: Optional[np.ndarray],
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int],
+) -> tuple[np.ndarray, np.ndarray, Optional[int]]:
+    """Retrieves instances that have at least one point in the overlap region."""
+
+    if is_in_overlap is None:
+        return prediction, target, unlabeled_instance_id
+
+    overlap_unlabeled_instance_id = invalid_instance_id - 1 if unlabeled_instance_id is None else unlabeled_instance_id
+
+    prediction_filtered = prediction.copy()
+    target_filtered = target.copy()
+
+    valid_target_overlap_mask = np.logical_and(is_in_overlap, target != invalid_instance_id)
+    if unlabeled_instance_id is not None:
+        valid_target_overlap_mask = np.logical_and(valid_target_overlap_mask, target != unlabeled_instance_id)
+    valid_prediction_overlap_mask = np.logical_and(is_in_overlap, prediction != invalid_instance_id)
+
+    overlap_target_instance_ids = np.unique(target[valid_target_overlap_mask])
+    overlap_prediction_instance_ids = np.unique(prediction[valid_prediction_overlap_mask])
+
+    target_keep_mask = np.isin(target, overlap_target_instance_ids)
+    prediction_keep_mask = np.isin(prediction, overlap_prediction_instance_ids)
+
+    target_filtered[~target_keep_mask] = overlap_unlabeled_instance_id
+    prediction_filtered[~prediction_keep_mask] = invalid_instance_id
+
+    return prediction_filtered, target_filtered, overlap_unlabeled_instance_id
+
+
+def _initialize_metric_worker() -> None:
+    """Reduce worker oversubscription that can destabilize process pools on Windows."""
+
+    torch.set_num_threads(1)
+    if hasattr(torch, "set_num_interop_threads"):
+        torch.set_num_interop_threads(1)
+
+
+def _load_target_and_prediction(
+    prediction_path: Union[str, Path],
+    scene_point_cloud_folder: Union[str, Path],
+    target_file_suffix: str,
+    prediction_column: str,
+    scene_point_cloud_instance_target_column: str,
+    scene_point_cloud_invalid_instance_id: int,
+    scene_point_cloud_unlabeled_instance_id: Optional[int],
+) -> tuple[str, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+    """Load one merged prediction together with the corresponding target."""
+
+    prediction_path = Path(prediction_path)
+    scene_point_cloud_folder = Path(scene_point_cloud_folder)
+    point_cloud_id = prediction_path.stem
+    target_path = get_scene_point_cloud_path(
+        Path(point_cloud_id),
+        scene_point_cloud_folder=scene_point_cloud_folder,
+        target_suffix=target_file_suffix,
+    )
+    target_point_cloud = read(target_path, columns=["x", "y", "z", scene_point_cloud_instance_target_column])
+    target = _normalize_target_labels(
+        target_point_cloud[scene_point_cloud_instance_target_column].to_numpy(),
+        invalid_instance_id=scene_point_cloud_invalid_instance_id,
+        unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+    )
+
+    prediction_point_cloud = read(prediction_path, columns=[prediction_column, "is_in_overlap"])
+    is_in_overlap = prediction_point_cloud["is_in_overlap"].to_numpy(dtype=bool)
+    prediction = prediction_point_cloud[prediction_column].to_numpy(dtype=np.int64)
+
+    if len(target) != len(prediction):
+        raise ValueError(
+            f"Target and prediction length differ for {point_cloud_id}: {len(target)} != {len(prediction)}"
+        )
+
+    return point_cloud_id, target, prediction, is_in_overlap
+
+
+def _compute_prediction_group_metrics(
+    tile_input_name: str,
+    config_name: str,
+    prediction_paths: list[Union[str, Path]],
+    per_file_cache_path: Union[str, Path],
+    total_cache_path: Union[str, Path],
+    scene_point_cloud_folder: Union[str, Path],
+    target_file_suffix: str,
+    full_point_cloud_instance_target_column: str,
+    prediction_column: str,
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int],
+    detection_metric_matching_method: str,
+    segmentation_metric_matching_method: str,
+    scene_point_cloud_invalid_instance_id: int = 0,
+    scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
+) -> dict[str, Any]:
+    """Compute per-file rows and one global summary for a tile-input/config group."""
+
+    per_file_cache_path = Path(per_file_cache_path)
+    total_cache_path = Path(total_cache_path)
+    if per_file_cache_path.exists() and total_cache_path.exists():
+        return {
+            "per_file_metrics": pd.read_csv(per_file_cache_path),
+            "total_metrics": pd.read_csv(total_cache_path),
+        }
+
+    total_metrics = create_metrics(
+        invalid_instance_id=invalid_instance_id,
+        unlabeled_instance_id=unlabeled_instance_id,
+        detection_metric_matching_method=detection_metric_matching_method,
+        segmentation_metric_matching_method=segmentation_metric_matching_method,
+    )
+    overlap_unlabeled_instance_id = (
+        unlabeled_instance_id if unlabeled_instance_id is not None else invalid_instance_id - 1
+    )
+    overlap_total_metrics = create_metrics(
+        invalid_instance_id=invalid_instance_id,
+        unlabeled_instance_id=overlap_unlabeled_instance_id,
+        detection_metric_matching_method=detection_metric_matching_method,
+        segmentation_metric_matching_method=segmentation_metric_matching_method,
+        prefix="overlap_only_",
+    )
+
+    per_file_metrics: list[dict[str, Any]] = []
+
+    for prediction_path in prediction_paths:
+        point_cloud_id, target, prediction, is_in_overlap = _load_target_and_prediction(
+            prediction_path=prediction_path,
+            scene_point_cloud_folder=scene_point_cloud_folder,
+            target_file_suffix=target_file_suffix,
+            scene_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+            prediction_column=prediction_column,
+            scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
+            scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+        )
+
+        file_metric_collection = create_metrics(
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=unlabeled_instance_id,
+            detection_metric_matching_method=detection_metric_matching_method,
+            segmentation_metric_matching_method=segmentation_metric_matching_method,
+        )
+        file_metric_collection.update(torch.from_numpy(prediction), torch.from_numpy(target), reduce=True)
+        file_metrics = {
+            metric_name: float(metric_value.item())
+            for metric_name, metric_value in file_metric_collection.compute().items()
+        }
+        total_metrics.update(torch.from_numpy(prediction), torch.from_numpy(target), reduce=True)
+
+        overlap_prediction, overlap_target, overlap_unlabeled_instance_id = _get_instances_in_overlap(
+            prediction,
+            target,
+            is_in_overlap,
+            invalid_instance_id,
+            unlabeled_instance_id,
+        )
+        overlap_file_metric_collection = create_metrics(
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=overlap_unlabeled_instance_id,
+            detection_metric_matching_method=detection_metric_matching_method,
+            segmentation_metric_matching_method=segmentation_metric_matching_method,
+            prefix="overlap_only_",
+        )
+        overlap_file_metric_collection.update(
+            torch.from_numpy(overlap_prediction), torch.from_numpy(overlap_target), reduce=True
+        )
+        overlap_file_metrics = {
+            metric_name: float(metric_value.item())
+            for metric_name, metric_value in overlap_file_metric_collection.compute().items()
+        }
+        overlap_total_metrics.update(
+            torch.from_numpy(overlap_prediction), torch.from_numpy(overlap_target), reduce=True
+        )
+
+        per_file_metric_row = {
+            "tile_input_name": tile_input_name,
+            "config_name": config_name,
+            "point_cloud": point_cloud_id,
+        }
+        per_file_metric_row.update(file_metrics)
+        per_file_metric_row.update(overlap_file_metrics)
+        per_file_metrics.append(per_file_metric_row)
+
+    total_metric_row: dict[str, Any] = {
+        "tile_input_name": tile_input_name,
+        "config_name": config_name,
+    }
+    total_metric_row.update(
+        {
+            f"{metric_name}_mean": float(metric_value.item())
+            for metric_name, metric_value in total_metrics.compute().items()
+        }
+    )
+    total_metric_row.update(
+        {
+            f"{metric_name}_mean": float(metric_value.item())
+            for metric_name, metric_value in overlap_total_metrics.compute().items()
+        }
+    )
+
+    per_file_metrics_df = pd.DataFrame(per_file_metrics)
+    total_metrics_df = pd.DataFrame([total_metric_row])
+    per_file_cache_path.parent.mkdir(exist_ok=True, parents=True)
+    per_file_metrics_df.to_csv(per_file_cache_path, index=False)
+    total_metrics_df.to_csv(total_cache_path, index=False)
+
+    return {
+        "per_file_metrics": per_file_metrics_df,
+        "total_metrics": total_metrics_df,
+    }
+
+
+def aggregate_metric_rows(
+    per_file_metrics: pd.DataFrame,
+    *,
+    group_columns: list[str],
+    metric_columns: Optional[Iterable[str]] = None,
+    statistic_suffixes: Optional[dict[str, str]] = None,
+) -> pd.DataFrame:
+    """Aggregate metric rows into mean/std summaries."""
+
+    metric_columns = list(
+        metric_columns or [column for column in evaluation_metric_columns() if column in per_file_metrics.columns]
+    )
+    if not metric_columns:
+        return per_file_metrics[group_columns].drop_duplicates().reset_index(drop=True)
+
+    statistic_suffixes = statistic_suffixes or {"mean": "mean", "std": "std"}
+    aggregation = {}
+    for metric_name in metric_columns:
+        for statistic, suffix in statistic_suffixes.items():
+            aggregation[f"{metric_name}_{suffix}"] = pd.NamedAgg(column=metric_name, aggfunc=statistic)
+
+    return per_file_metrics.groupby(group_columns, dropna=False).agg(**aggregation).reset_index()
+
+
+def compute_metrics_from_merged_outputs(
+    *,
+    merged_output_folder: Union[str, Path],
+    scene_point_cloud_folder: Union[str, Path],
+    merged_output_format: str = "laz",
+    target_file_suffix: str = ".ply",
+    full_point_cloud_instance_target_column: str = "treeID",
+    prediction_column: str = "instance_segmentation_prediction",
+    invalid_instance_id: int = -1,
+    unlabeled_instance_id: Optional[int] = None,
+    scene_point_cloud_invalid_instance_id: int = 0,
+    scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
+    detection_metric_matching_method: str = "panoptic_segmentation",
+    segmentation_metric_matching_method: str = "for_ai_net_coverage",
+    num_parallel_runs: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Recompute metrics from saved merged outputs without rerunning tile merging.
+
+    Args:
+        merged_output_folder: Folder containing saved merged outputs organized by tile input name and config name.
+        scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
+        merged_output_format: File extension of saved merged outputs.
+        target_file_suffix: Preferred suffix of target point cloud files.
+        full_point_cloud_instance_target_column: Instance target column in the target point clouds.
+        prediction_column: Prediction column in the merged output files.
+        invalid_instance_id: Instance ID used for invalid or missing predictions.
+        unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
+        scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point clouds that should be
+            preserved as invalid during label normalization.
+        scene_point_cloud_unlabeled_instance_id: Optional unlabeled instance ID in the scene-level target point
+            clouds that should be preserved during label normalization.
+        detection_metric_matching_method: Matching strategy for the detection metrics.
+        segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
+        num_parallel_runs: Number of worker processes or threads used while recomputing per-file metrics.
+
+    Returns:
+        Tuple containing:
+        1. Per-file metric rows.
+        2. Per-tile-input/config summary DataFrame.
+        3. Per-config summary DataFrame.
+    """
+
+    merged_output_folder = Path(merged_output_folder)
+    scene_point_cloud_folder = Path(scene_point_cloud_folder)
+    if num_parallel_runs < 1:
+        raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
+
+    metric_jobs = []
+
+    for tile_input_dir in sorted([path for path in merged_output_folder.iterdir() if path.is_dir()]):
+        for group_output_dir in sorted([path for path in tile_input_dir.iterdir() if path.is_dir()]):
+            prediction_paths = sorted(group_output_dir.glob(f"*.{merged_output_format}"))
+            if prediction_paths:
+                metric_jobs.append(
+                    {
+                        "tile_input_name": tile_input_dir.name,
+                        "config_name": group_output_dir.name,
+                        "prediction_paths": prediction_paths,
+                        "per_file_cache_path": group_output_dir / "metrics_per_file.csv",
+                        "total_cache_path":group_output_dir / "metrics_total.csv",
+                        "scene_point_cloud_folder": scene_point_cloud_folder,
+                        "target_file_suffix": target_file_suffix,
+                        "full_point_cloud_instance_target_column": full_point_cloud_instance_target_column,
+                        "prediction_column": prediction_column,
+                        "invalid_instance_id": invalid_instance_id,
+                        "unlabeled_instance_id": unlabeled_instance_id,
+                        "scene_point_cloud_invalid_instance_id": scene_point_cloud_invalid_instance_id,
+                        "scene_point_cloud_unlabeled_instance_id": scene_point_cloud_unlabeled_instance_id,
+                        "detection_metric_matching_method": detection_metric_matching_method,
+                        "segmentation_metric_matching_method": segmentation_metric_matching_method,
+                    }
+                )
+
+    if not metric_jobs:
+        return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    job_argument_order = (
+        "tile_input_name",
+        "config_name",
+        "prediction_paths",
+        "per_file_cache_path",
+        "total_cache_path",
+        "scene_point_cloud_folder",
+        "target_file_suffix",
+        "full_point_cloud_instance_target_column",
+        "prediction_column",
+        "invalid_instance_id",
+        "unlabeled_instance_id",
+        "scene_point_cloud_invalid_instance_id",
+        "scene_point_cloud_unlabeled_instance_id",
+        "detection_metric_matching_method",
+        "segmentation_metric_matching_method",
+    )
+    metric_job_args = [tuple(job[key] for key in job_argument_order) for job in metric_jobs]
+
+    if num_parallel_runs == 1:
+        metric_results = [_compute_prediction_group_metrics(*job_args) for job_args in metric_job_args]
+    else:
+        with mp.get_context("spawn").Pool(
+            processes=num_parallel_runs,
+            initializer=_initialize_metric_worker,
+        ) as pool:
+            metric_results = pool.starmap(_compute_prediction_group_metrics, metric_job_args)
+
+    # separate metrics for each input folder
+    per_file_metrics = pd.concat([result["per_file_metrics"] for result in metric_results], ignore_index=True)
+    per_input_metrics = pd.concat([result["total_metrics"] for result in metric_results], ignore_index=True)
+
+    # aggregate metrics across inputs
+    overall_metrics = aggregate_metric_rows(
+        per_input_metrics,
+        group_columns=["config_name"],
+        metric_columns=[
+            f"{column}_mean"
+            for column in [*evaluation_metric_columns(), *_overlap_only_metric_columns()]
+            if f"{column}_mean" in per_input_metrics.columns
+        ],
+        statistic_suffixes={"mean": "avg", "std": "std"},
+    )
+
+    return per_file_metrics, per_input_metrics, overall_metrics
+
+
+def evaluate_tile_merging_sweep(
+    *,
+    tile_input_folders: Iterable[Union[str, Path]],
+    tile_width: float,
+    tile_stride: float,
+    tile_merger_configurations: list[dict[str, Any]],
+    scene_point_cloud_folder: Union[str, Path],
+    merged_output_folder: Union[str, Path],
+    metrics_output_folder: Optional[Union[str, Path]] = None,
+    merged_output_format: str = "laz",
+    target_file_suffix: str = ".ply",
+    instance_prediction_column: str = "instance_segmentation",
+    tile_instance_target_column: str = "instance_segmentation_target",
+    tile_indices_column: str = "indices",
+    full_point_cloud_instance_target_column: str = "treeID",
+    invalid_instance_id: int = -1,
+    unlabeled_instance_id: Optional[int] = None,
+    scene_point_cloud_invalid_instance_id: int = 0,
+    scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
+    detection_metric_matching_method: str = "panoptic_segmentation",
+    segmentation_metric_matching_method: str = "for_ai_net_coverage",
+    recompute_metrics_only: bool = False,
+    num_parallel_runs: int = 1,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """
+    Evaluate multiple tile-merger configurations across one or more tile-input folders.
+
+    Args:
+        tile_input_folders: Folders containing per-scene tile subfolders. The sweep builds input configurations
+            internally from these paths.
+        tile_width: Tile width shared by all tile-input folders.
+        tile_stride: Tile stride shared by all tile-input folders.        tile_merger_configurations: Tile-merger configurations passed to :func:`create_tile_merger`.
+        scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
+        merged_output_folder: Folder where merged outputs are stored or written.
+        metrics_output_folder: Optional folder where the resulting metric CSV files are written.
+        merged_output_format: File extension used for saved merged outputs.
+        target_file_suffix: Preferred suffix of target point cloud files.
+        instance_prediction_column: Prediction column to read from tile files before merging.
+        tile_instance_target_column: Optional tile-level target column forwarded to the merger when present.
+        tile_indices_column: Column containing original point indices for tile points.
+        full_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
+        invalid_instance_id: Instance ID used for invalid or missing predictions.
+        unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
+        scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point clouds that should be
+            preserved as invalid during label normalization.
+        scene_point_cloud_unlabeled_instance_id: Optional unlabeled instance ID in the scene-level target point
+            clouds that should be preserved during label normalization.
+        detection_metric_matching_method: Matching strategy for the detection metrics.
+        segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
+        recompute_metrics_only: If :code:`True`, skip tile merging and recompute metrics from existing merged outputs.
+        num_parallel_runs: Number of workers used for tile merging and metric recomputation.
+
+    Returns:
+        Tuple containing:
+        1. Per-file metrics.
+        2. Per-input/config summary DataFrame.
+        3. Per-config summary DataFrame.
+    """
+
+    merged_output_folder = Path(merged_output_folder)
+    scene_point_cloud_folder = Path(scene_point_cloud_folder)
+    input_configs = build_input_configs(tile_input_folders, tile_width=tile_width, tile_stride=tile_stride)
+
+    if num_parallel_runs < 1:
+        raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
+
+    if not recompute_metrics_only:
+        merge_tasks: list[dict[str, Any]] = []
+        for input_config in input_configs:
+            tile_input_name = input_config["name"]
+            tile_input_folder = Path(input_config["tile_input_folder"])
+
+            tile_folders = sorted(path for path in tile_input_folder.iterdir() if path.is_dir())
+            for tile_merger_config in tile_merger_configurations:
+                missing_tile_folders = [
+                    tile_folder
+                    for tile_folder in tile_folders
+                    if not merged_output_path(
+                        merged_output_folder=merged_output_folder,
+                        tile_input_name=tile_input_name,
+                        config_name=tile_merger_config["name"],
+                        point_cloud_id=tile_folder.stem,
+                        merged_output_format=merged_output_format,
+                    ).exists()
+                ]
+                if missing_tile_folders:
+                    merge_tasks.append(
+                        {
+                            "tile_input_name": tile_input_name,
+                            "tile_folders": missing_tile_folders,
+                            "tile_merger_config": tile_merger_config,
+                            "tile_width": input_config["tile_width"],
+                            "tile_stride": input_config["tile_stride"],
+                        }
+                    )
+
+        def run_merge_task(task: dict[str, Any]) -> None:
+            merger = create_tile_merger(config=task["tile_merger_config"], invalid_instance_id=invalid_instance_id)
+            config_name = task["tile_merger_config"]["name"]
+
+            for tile_folder in task["tile_folders"]:
+                output_path = merged_output_path(
+                    merged_output_folder=merged_output_folder,
+                    tile_input_name=task["tile_input_name"],
+                    config_name=config_name,
+                    point_cloud_id=tile_folder.stem,
+                    merged_output_format=merged_output_format,
+                )
+                if output_path.exists():
+                    continue
+
+                prediction, scene_point_cloud, is_in_overlap = merge_tiles_for_scene_point_cloud(
+                    tile_folder=tile_folder,
+                    merger=merger,
+                    scene_point_cloud_folder=scene_point_cloud_folder,
+                    target_file_suffix=target_file_suffix,
+                    full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+                    instance_prediction_column=instance_prediction_column,
+                    tile_instance_target_column=tile_instance_target_column,
+                    tile_indices_column=tile_indices_column,
+                    tile_width=task["tile_width"],
+                    tile_stride=task["tile_stride"],
+                    invalid_instance_id=invalid_instance_id,
+                    scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
+                    scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+                )
+                save_merged_point_cloud(scene_point_cloud, prediction, is_in_overlap, output_path)
+
+        if num_parallel_runs == 1:
+            for task in merge_tasks:
+                run_merge_task(task)
+        else:
+            with ThreadPoolExecutor(max_workers=num_parallel_runs) as executor:
+                list(executor.map(run_merge_task, merge_tasks))
+
+    per_file_metrics, per_input_metrics, overall_metrics = compute_metrics_from_merged_outputs(
+        merged_output_folder=merged_output_folder,
+        scene_point_cloud_folder=scene_point_cloud_folder,
+        merged_output_format=merged_output_format,
+        target_file_suffix=target_file_suffix,
+        full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+        prediction_column="instance_segmentation_prediction",
+        invalid_instance_id=invalid_instance_id,
+        unlabeled_instance_id=unlabeled_instance_id,
+        scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
+        scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+        detection_metric_matching_method=detection_metric_matching_method,
+        segmentation_metric_matching_method=segmentation_metric_matching_method,
+        num_parallel_runs=num_parallel_runs,
+    )
+
+    if metrics_output_folder is not None:
+        metrics_output_folder = Path(metrics_output_folder)
+        metrics_output_folder.mkdir(exist_ok=True, parents=True)
+        per_file_metrics.to_csv(metrics_output_folder / "tile_merging_metrics_per_file.csv", index=False)
+        per_input_metrics.to_csv(metrics_output_folder / "tile_merging_metrics_per_tile_input.csv", index=False)
+        overall_metrics.to_csv(metrics_output_folder / "tile_merging_metrics.csv", index=False)
+
+    return per_file_metrics, per_input_metrics, overall_metrics

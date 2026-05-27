@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pointtree-former-evaluation"
+version = "0.1.0"
+description = "Evaluation utilities for PointTreeFormer."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = ["pointtorch"]
+
+[project.optional-dependencies]
+dev = ["black"]
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+py-modules = ["metrics"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
