@@ -13,6 +13,7 @@ __all__ = [
 import multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import Lock
 from typing import Any, Iterable, Optional, Union
 
 import numpy as np
@@ -38,6 +39,12 @@ from .utils import (
     save_merged_point_cloud,
     tile_grid_index,
 )
+
+
+def _print_progress(message: str) -> None:
+    """Print a short progress message for long-running sweep steps."""
+
+    print(f"[block-merging] {message}", flush=True)
 
 
 def _unique_tile_input_names(paths: list[Path]) -> list[str]:
@@ -372,12 +379,15 @@ def _compute_prediction_group_metrics(
 
     per_file_cache_path = Path(per_file_cache_path)
     total_cache_path = Path(total_cache_path)
+    group_name = f"{tile_input_name} / {config_name}"
     if per_file_cache_path.exists() and total_cache_path.exists():
+        _print_progress(f"Metrics cache hit for {group_name}.")
         return {
             "per_file_metrics": pd.read_csv(per_file_cache_path),
             "total_metrics": pd.read_csv(total_cache_path),
         }
 
+    _print_progress(f"Computing metrics for {group_name} ({len(prediction_paths)} scene point clouds).")
     total_metrics = create_metrics(
         invalid_instance_id=invalid_instance_id,
         unlabeled_instance_id=unlabeled_instance_id,
@@ -477,6 +487,7 @@ def _compute_prediction_group_metrics(
     per_file_cache_path.parent.mkdir(exist_ok=True, parents=True)
     per_file_metrics_df.to_csv(per_file_cache_path, index=False)
     total_metrics_df.to_csv(total_cache_path, index=False)
+    _print_progress(f"Finished metrics for {group_name}.")
 
     return {
         "per_file_metrics": per_file_metrics_df,
@@ -583,7 +594,12 @@ def compute_metrics_from_merged_outputs(
                 )
 
     if not metric_jobs:
+        _print_progress("No merged outputs found for metric computation.")
         return pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
+
+    _print_progress(
+        f"Computing metrics for {len(metric_jobs)} tile-input/config groups with {num_parallel_runs} worker(s)."
+    )
 
     job_argument_order = (
         "tile_input_name",
@@ -628,6 +644,8 @@ def compute_metrics_from_merged_outputs(
         ],
         statistic_suffixes={"mean": "avg", "std": "std"},
     )
+
+    _print_progress("Finished metric aggregation.")
 
     return per_file_metrics, per_input_metrics, overall_metrics
 
@@ -728,9 +746,24 @@ def evaluate_tile_merging_sweep(
                         }
                     )
 
+        if merge_tasks:
+            total_missing_outputs = sum(len(task["tile_folders"]) for task in merge_tasks)
+            _print_progress(
+                f"Merging {total_missing_outputs} scene point clouds across {len(merge_tasks)} "
+                f"tile-input/config groups with {num_parallel_runs} worker(s)."
+            )
+        else:
+            _print_progress("All merged outputs already exist. Skipping tile merging.")
+
+        merge_progress_lock = Lock()
+        completed_merge_tasks = 0
+
         def run_merge_task(task: dict[str, Any]) -> None:
+            nonlocal completed_merge_tasks
             merger = create_tile_merger(config=task["tile_merger_config"], invalid_instance_id=invalid_instance_id)
             config_name = task["tile_merger_config"]["name"]
+            group_name = f"{task['tile_input_name']} / {config_name}"
+            _print_progress(f"Starting merge for {group_name} ({len(task['tile_folders'])} scene point clouds).")
 
             for tile_folder in task["tile_folders"]:
                 output_path = merged_output_path(
@@ -760,6 +793,10 @@ def evaluate_tile_merging_sweep(
                 )
                 save_merged_point_cloud(scene_point_cloud, prediction, is_in_overlap, output_path)
 
+            with merge_progress_lock:
+                completed_merge_tasks += 1
+                _print_progress(f"Finished merge for {group_name} ({completed_merge_tasks}/{len(merge_tasks)} groups).")
+
         if num_parallel_runs == 1:
             for task in merge_tasks:
                 run_merge_task(task)
@@ -767,6 +804,7 @@ def evaluate_tile_merging_sweep(
             with ThreadPoolExecutor(max_workers=num_parallel_runs) as executor:
                 list(executor.map(run_merge_task, merge_tasks))
 
+    _print_progress("Starting metric recomputation from merged outputs.")
     per_file_metrics, per_input_metrics, overall_metrics = compute_metrics_from_merged_outputs(
         merged_output_folder=merged_output_folder,
         scene_point_cloud_folder=scene_point_cloud_folder,
@@ -789,5 +827,6 @@ def evaluate_tile_merging_sweep(
         per_file_metrics.to_csv(metrics_output_folder / "tile_merging_metrics_per_file.csv", index=False)
         per_input_metrics.to_csv(metrics_output_folder / "tile_merging_metrics_per_tile_input.csv", index=False)
         overall_metrics.to_csv(metrics_output_folder / "tile_merging_metrics.csv", index=False)
+        _print_progress(f"Saved metric tables to {metrics_output_folder}.")
 
     return per_file_metrics, per_input_metrics, overall_metrics
