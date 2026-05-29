@@ -32,6 +32,7 @@ from pointtorch_dev.models.tile_mergers import (
 from ..metrics import create_metrics, metric_columns as evaluation_metric_columns
 from .tile_mergers import create_tile_merger
 from .utils import (
+    _safe_path_name,
     get_scene_point_cloud_path,
     get_tile_paths,
     load_tile_centers,
@@ -523,6 +524,7 @@ def compute_metrics_from_merged_outputs(
     *,
     merged_output_folder: Union[str, Path],
     scene_point_cloud_folder: Union[str, Path],
+    input_configs: Iterable[dict[str, Any]],
     merged_output_format: str = "laz",
     target_file_suffix: str = ".ply",
     full_point_cloud_instance_target_column: str = "treeID",
@@ -541,6 +543,8 @@ def compute_metrics_from_merged_outputs(
     Args:
         merged_output_folder: Folder containing saved merged outputs organized by tile input name and config name.
         scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
+        input_configs: Input configurations restricting which tile-input folders and scene point clouds are
+            considered during metric computation.
         merged_output_format: File extension of saved merged outputs.
         target_file_suffix: Preferred suffix of target point cloud files.
         full_point_cloud_instance_target_column: Instance target column in the target point clouds.
@@ -567,9 +571,14 @@ def compute_metrics_from_merged_outputs(
     if num_parallel_runs < 1:
         raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
 
+    relevant_inputs = [_safe_path_name(input_config["name"]) for input_config in input_configs]
+
     metric_jobs = []
 
     for tile_input_dir in sorted([path for path in merged_output_folder.iterdir() if path.is_dir()]):
+        if tile_input_dir.name not in relevant_inputs:
+            continue
+
         for group_output_dir in sorted([path for path in tile_input_dir.iterdir() if path.is_dir()]):
             prediction_paths = sorted(group_output_dir.glob(f"*.{merged_output_format}"))
             if prediction_paths:
@@ -613,10 +622,10 @@ def compute_metrics_from_merged_outputs(
         "prediction_column",
         "invalid_instance_id",
         "unlabeled_instance_id",
-        "scene_point_cloud_invalid_instance_id",
-        "scene_point_cloud_unlabeled_instance_id",
         "detection_metric_matching_method",
         "segmentation_metric_matching_method",
+        "scene_point_cloud_invalid_instance_id",
+        "scene_point_cloud_unlabeled_instance_id",
     )
     metric_job_args = [tuple(job[key] for key in job_argument_order) for job in metric_jobs]
 
@@ -804,10 +813,11 @@ def evaluate_tile_merging_sweep(
             with ThreadPoolExecutor(max_workers=num_parallel_runs) as executor:
                 list(executor.map(run_merge_task, merge_tasks))
 
-    _print_progress("Starting metric recomputation from merged outputs.")
+    _print_progress("Starting metric computation from merged outputs.")
     per_file_metrics, per_input_metrics, overall_metrics = compute_metrics_from_merged_outputs(
         merged_output_folder=merged_output_folder,
         scene_point_cloud_folder=scene_point_cloud_folder,
+        input_configs=input_configs,
         merged_output_format=merged_output_format,
         target_file_suffix=target_file_suffix,
         full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
@@ -818,7 +828,7 @@ def evaluate_tile_merging_sweep(
         scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
         detection_metric_matching_method=detection_metric_matching_method,
         segmentation_metric_matching_method=segmentation_metric_matching_method,
-        num_parallel_runs=num_parallel_runs,
+        num_parallel_runs=1,#  num_parallel_runs,
     )
 
     if metrics_output_folder is not None:
