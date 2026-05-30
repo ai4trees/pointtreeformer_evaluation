@@ -19,7 +19,7 @@ from typing import Any, Iterable, Optional, Union
 import numpy as np
 import pandas as pd
 from pointtorch import read
-from pointtorch.operations.numpy import make_labels_consecutive
+from pointtorch.operations.numpy import make_labels_consecutive, voxel_downsampling
 import torch
 
 from pointtorch_dev.models.tile_mergers import (
@@ -191,6 +191,20 @@ def tile_buffer_mask(
     return (local_xy >= buffer_radius).any(axis=-1)
 
 
+def tile_downsampling_mask(
+    tile: Any,
+    *,
+    voxel_size: float,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Compute a voxel-downsampling mask and the voxel assignment of every original point."""
+
+    _, selected_indices, inverse_indices = voxel_downsampling(tile.xyz(), voxel_size)
+    downsampling_mask = np.zeros(len(tile), dtype=bool)
+    downsampling_mask[selected_indices.astype(np.int64, copy=False)] = True
+
+    return downsampling_mask, inverse_indices
+
+
 def merge_tiles_for_scene_point_cloud(
     *,
     tile_folder: Path,
@@ -204,6 +218,7 @@ def merge_tiles_for_scene_point_cloud(
     tile_width: float,
     tile_stride: float,
     buffer_width: Optional[float] = None,
+    voxel_size: Optional[float] = None,
     invalid_instance_id: int,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
@@ -225,6 +240,7 @@ def merge_tiles_for_scene_point_cloud(
         tile_stride: Stride between adjacent tile centers in the scene coordinate system.
         buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` and :code:`is_in_center` from the
             tile geometry. If :code:`None`, the stored tile columns are used as-is.
+        voxel_size: Optional voxel size used to downsample each tile before merging. Metrics remain full-resolution.
         invalid_instance_id: Instance ID used for points without a merged prediction.
         scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point cloud that should be treated
             as invalid while normalizing target labels.
@@ -258,7 +274,17 @@ def merge_tiles_for_scene_point_cloud(
 
     for tile_path in tile_paths:
         tile = read(tile_path)
-        point_indices = tile[tile_indices_column].to_numpy(dtype=np.int64)
+        point_indices_full_resolution = tile[tile_indices_column].to_numpy(dtype=np.int64)
+        if voxel_size is None:
+            downsampling_mask = np.ones(len(tile), dtype=bool)
+            inverse_indices = np.arange(len(tile), dtype=np.int64)
+        else:
+            downsampling_mask, inverse_indices = tile_downsampling_mask(
+                tile, voxel_size=voxel_size,
+            )
+
+        point_indices = point_indices_full_resolution[downsampling_mask]
+        tile_instance_predictions = tile[instance_prediction_column].to_numpy(dtype=np.int64)[downsampling_mask]
         tile_is_in_overlap = tile_overlap_mask(
             tile,
             tile_center=tile_centers[tile_path],
@@ -266,35 +292,46 @@ def merge_tiles_for_scene_point_cloud(
             tile_width=tile_width,
             tile_stride=tile_stride,
         )
-        is_in_overlap[point_indices] = np.logical_or(is_in_overlap[point_indices], tile_is_in_overlap)
+        is_in_overlap[point_indices_full_resolution] = np.logical_or(
+            is_in_overlap[point_indices_full_resolution],
+            tile_is_in_overlap,
+        )
         tile_dict = {
-            "instance_segmentation": tile[instance_prediction_column].to_numpy(dtype=np.int64),
+            "instance_segmentation": tile_instance_predictions,
             "indices": point_indices,
-            "is_in_overlap": np.logical_and(tile["is_in_overlap"].to_numpy(dtype=bool), has_prediction[point_indices]),
+            "is_in_overlap": np.logical_and(
+                tile["is_in_overlap"].to_numpy(dtype=bool)[downsampling_mask],
+                has_prediction[point_indices],
+            ),
         }
         if tile_instance_target_column in tile.columns:
-            tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)
+            tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)[
+                downsampling_mask
+            ]
 
         if buffer_width is not None:
-            tile_dict["is_in_buffer"] = tile_buffer_mask(
+            tile_buffer = tile_buffer_mask(
                 tile,
                 tile_center=tile_centers[tile_path],
                 tile_width=tile_width,
                 buffer_width=buffer_width,
             )
+            tile_dict["is_in_buffer"] = tile_buffer[downsampling_mask]
             if "is_in_center" not in tile_dict:
                 tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
+            else:
+                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)[downsampling_mask]
         else:
             if "is_in_center" in tile.columns:
-                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
+                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)[downsampling_mask]
             if "is_in_buffer" in tile.columns:
-                tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)
+                tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)[downsampling_mask]
             if "is_in_center" not in tile_dict and "is_in_buffer" in tile_dict:
                 tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
 
         for key in merger.additional_state_arrays():
             if key in tile.columns:
-                tile_dict[key] = tile[key].to_numpy()
+                tile_dict[key] = tile[key].to_numpy()[downsampling_mask]
 
         merger.merge_tiles(
             "instance_segmentation",
@@ -302,7 +339,9 @@ def merge_tiles_for_scene_point_cloud(
             tile_dict,
             extra_state_arrays=extra_state_arrays,
         )
-        has_prediction[point_indices] = True
+        merged_instance_predictions = merged_instance_ids[point_indices]
+        merged_instance_ids[point_indices_full_resolution] = merged_instance_predictions[inverse_indices]
+        has_prediction[point_indices_full_resolution] = True
 
     if not has_prediction.all():
         raise ValueError("Encountered incomplete prediction.")
@@ -705,6 +744,7 @@ def evaluate_tile_merging_sweep(
     tile_instance_target_column: str = "instance_segmentation_target",
     tile_indices_column: str = "indices",
     buffer_width: Optional[float] = None,
+    voxel_size: Optional[float] = None,
     full_point_cloud_instance_target_column: str = "treeID",
     invalid_instance_id: int = -1,
     unlabeled_instance_id: Optional[int] = None,
@@ -732,6 +772,7 @@ def evaluate_tile_merging_sweep(
         tile_instance_target_column: Optional tile-level target column forwarded to the merger when present.
         tile_indices_column: Column containing original point indices for tile points.
         buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` for each tile during merging.
+        voxel_size: Optional voxel size used to downsample each tile for merging while keeping full-resolution metrics.
         full_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
         invalid_instance_id: Instance ID used for invalid or missing predictions.
         unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
@@ -830,6 +871,7 @@ def evaluate_tile_merging_sweep(
                     tile_width=task["tile_width"],
                     tile_stride=task["tile_stride"],
                     buffer_width=buffer_width,
+                    voxel_size=voxel_size,
                     invalid_instance_id=invalid_instance_id,
                     scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
                     scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
