@@ -191,20 +191,6 @@ def tile_buffer_mask(
     return (local_xy >= buffer_radius).any(axis=-1)
 
 
-def tile_downsampling_mask(
-    tile: Any,
-    *,
-    voxel_size: float,
-) -> tuple[np.ndarray, np.ndarray]:
-    """Compute a voxel-downsampling mask and the voxel assignment of every original point."""
-
-    _, selected_indices, inverse_indices = voxel_downsampling(tile.xyz(), voxel_size)
-    downsampling_mask = np.zeros(len(tile), dtype=bool)
-    downsampling_mask[selected_indices.astype(np.int64, copy=False)] = True
-
-    return downsampling_mask, inverse_indices
-
-
 def merge_tiles_for_scene_point_cloud(
     *,
     tile_folder: Path,
@@ -262,11 +248,24 @@ def merge_tiles_for_scene_point_cloud(
         unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
     )
 
-    merged_instance_ids = np.full(len(scene_point_cloud), fill_value=invalid_instance_id, dtype=np.int64)
-    has_prediction = np.zeros(len(scene_point_cloud), dtype=bool)
+    if voxel_size is None:
+        selected_scene_point_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
+        scene_inverse_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
+    else:
+        _, selected_scene_point_indices, scene_inverse_indices = voxel_downsampling(
+            scene_point_cloud.xyz(),
+            voxel_size,
+            point_aggregation="nearest_neighbor",
+        )
+
+    selected_scene_point_lookup = np.full(len(scene_point_cloud), fill_value=-1, dtype=np.int64)
+    selected_scene_point_lookup[selected_scene_point_indices] = np.arange(len(selected_scene_point_indices), dtype=np.int64)
+
+    merged_instance_ids = np.full(len(selected_scene_point_indices), fill_value=invalid_instance_id, dtype=np.int64)
+    has_prediction = np.zeros(len(selected_scene_point_indices), dtype=bool)
     is_in_overlap = np.zeros(len(scene_point_cloud), dtype=bool)
     extra_state_arrays = {
-        key: np.zeros(len(scene_point_cloud), dtype=np.float32) for key in merger.additional_state_arrays()
+        key: np.zeros(len(selected_scene_point_indices), dtype=np.float32) for key in merger.additional_state_arrays()
     }
     tile_paths = get_tile_paths(tile_folder)
     tile_centers = load_tile_centers(tile_paths)
@@ -275,15 +274,8 @@ def merge_tiles_for_scene_point_cloud(
     for tile_path in tile_paths:
         tile = read(tile_path)
         point_indices_full_resolution = tile[tile_indices_column].to_numpy(dtype=np.int64)
-        if voxel_size is None:
-            downsampling_mask = np.ones(len(tile), dtype=bool)
-            inverse_indices = np.arange(len(tile), dtype=np.int64)
-        else:
-            downsampling_mask, inverse_indices = tile_downsampling_mask(
-                tile, voxel_size=voxel_size,
-            )
-
-        point_indices = point_indices_full_resolution[downsampling_mask]
+        downsampling_mask = selected_scene_point_lookup[point_indices_full_resolution] >= 0
+        point_indices = selected_scene_point_lookup[point_indices_full_resolution[downsampling_mask]]
         tile_instance_predictions = tile[instance_prediction_column].to_numpy(dtype=np.int64)[downsampling_mask]
         tile_is_in_overlap = tile_overlap_mask(
             tile,
@@ -339,14 +331,14 @@ def merge_tiles_for_scene_point_cloud(
             tile_dict,
             extra_state_arrays=extra_state_arrays,
         )
-        merged_instance_predictions = merged_instance_ids[point_indices]
-        merged_instance_ids[point_indices_full_resolution] = merged_instance_predictions[inverse_indices]
-        has_prediction[point_indices_full_resolution] = True
+        has_prediction[point_indices] = True
 
     if not has_prediction.all():
         raise ValueError("Encountered incomplete prediction.")
 
-    return merged_instance_ids, scene_point_cloud, is_in_overlap
+    full_resolution_prediction = merged_instance_ids[scene_inverse_indices]
+
+    return full_resolution_prediction, scene_point_cloud, is_in_overlap
 
 
 def _get_instances_in_overlap(
