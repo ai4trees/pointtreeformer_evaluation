@@ -252,6 +252,7 @@ def merge_tiles_for_scene_point_cloud(
         selected_scene_point_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
         scene_inverse_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
     else:
+        print(f"Downsampling with voxel size {voxel_size}")
         _, selected_scene_point_indices, scene_inverse_indices = voxel_downsampling(
             scene_point_cloud.xyz(),
             voxel_size,
@@ -534,13 +535,13 @@ def _compute_prediction_group_metrics(
     }
     total_metric_row.update(
         {
-            f"{metric_name}_mean": float(metric_value.item())
+            metric_name: float(metric_value.item())
             for metric_name, metric_value in total_metrics.compute().items()
         }
     )
     total_metric_row.update(
         {
-            f"{metric_name}_mean": float(metric_value.item())
+            metric_name: float(metric_value.item())
             for metric_name, metric_value in overlap_total_metrics.compute().items()
         }
     )
@@ -715,9 +716,9 @@ def compute_metrics_from_merged_outputs(
         per_input_metrics,
         group_columns=["config_name"],
         metric_columns=[
-            f"{column}_mean"
+            column
             for column in [*evaluation_metric_columns(), *_overlap_only_metric_columns()]
-            if f"{column}_mean" in per_input_metrics.columns
+            if column in per_input_metrics.columns
         ],
         statistic_suffixes={"mean": "avg", "std": "std"},
     )
