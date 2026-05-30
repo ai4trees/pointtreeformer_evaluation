@@ -173,6 +173,24 @@ def tile_overlap_mask(
     return np.logical_and(tile_is_in_overlap, has_neighboring_side_overlap)
 
 
+def tile_buffer_mask(
+    tile: Any,
+    *,
+    tile_center: np.ndarray,
+    tile_width: float,
+    buffer_width: float,
+) -> np.ndarray:
+    """Compute the tile buffer mask from tile geometry and the requested buffer width."""
+
+    if buffer_width <= 0:
+        return np.zeros(len(tile), dtype=bool)
+
+    local_xy = np.abs(tile.xyz()[:, :2] - tile_center.reshape(1, 2))
+    buffer_radius = tile_width / 2 - buffer_width
+
+    return (local_xy >= buffer_radius).any(axis=-1)
+
+
 def merge_tiles_for_scene_point_cloud(
     *,
     tile_folder: Path,
@@ -185,6 +203,7 @@ def merge_tiles_for_scene_point_cloud(
     tile_indices_column: str,
     tile_width: float,
     tile_stride: float,
+    buffer_width: Optional[float] = None,
     invalid_instance_id: int,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
@@ -204,6 +223,8 @@ def merge_tiles_for_scene_point_cloud(
             cloud.
         tile_width: Width of one tile in the scene coordinate system.
         tile_stride: Stride between adjacent tile centers in the scene coordinate system.
+        buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` and :code:`is_in_center` from the
+            tile geometry. If :code:`None`, the stored tile columns are used as-is.
         invalid_instance_id: Instance ID used for points without a merged prediction.
         scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point cloud that should be treated
             as invalid while normalizing target labels.
@@ -254,12 +275,22 @@ def merge_tiles_for_scene_point_cloud(
         if tile_instance_target_column in tile.columns:
             tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)
 
-        if "is_in_center" in tile.columns:
-            tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
-        if "is_in_buffer" in tile.columns:
-            tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)
-        if "is_in_center" not in tile_dict and "is_in_buffer" in tile_dict:
-            tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
+        if buffer_width is not None:
+            tile_dict["is_in_buffer"] = tile_buffer_mask(
+                tile,
+                tile_center=tile_centers[tile_path],
+                tile_width=tile_width,
+                buffer_width=buffer_width,
+            )
+            if "is_in_center" not in tile_dict:
+                tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
+        else:
+            if "is_in_center" in tile.columns:
+                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
+            if "is_in_buffer" in tile.columns:
+                tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)
+            if "is_in_center" not in tile_dict and "is_in_buffer" in tile_dict:
+                tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
 
         for key in merger.additional_state_arrays():
             if key in tile.columns:
@@ -673,6 +704,7 @@ def evaluate_tile_merging_sweep(
     instance_prediction_column: str = "instance_segmentation",
     tile_instance_target_column: str = "instance_segmentation_target",
     tile_indices_column: str = "indices",
+    buffer_width: Optional[float] = None,
     full_point_cloud_instance_target_column: str = "treeID",
     invalid_instance_id: int = -1,
     unlabeled_instance_id: Optional[int] = None,
@@ -699,6 +731,7 @@ def evaluate_tile_merging_sweep(
         instance_prediction_column: Prediction column to read from tile files before merging.
         tile_instance_target_column: Optional tile-level target column forwarded to the merger when present.
         tile_indices_column: Column containing original point indices for tile points.
+        buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` for each tile during merging.
         full_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
         invalid_instance_id: Instance ID used for invalid or missing predictions.
         unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
@@ -796,6 +829,7 @@ def evaluate_tile_merging_sweep(
                     tile_indices_column=tile_indices_column,
                     tile_width=task["tile_width"],
                     tile_stride=task["tile_stride"],
+                    buffer_width=buffer_width,
                     invalid_instance_id=invalid_instance_id,
                     scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
                     scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
