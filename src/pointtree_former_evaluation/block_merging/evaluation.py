@@ -587,6 +587,7 @@ def compute_metrics_from_merged_outputs(
     merged_output_folder: Union[str, Path],
     scene_point_cloud_folder: Union[str, Path],
     input_configs: Iterable[dict[str, Any]],
+    config_names: Optional[Iterable[str]] = None,
     merged_output_format: str = "laz",
     target_file_suffix: str = ".ply",
     full_point_cloud_instance_target_column: str = "treeID",
@@ -607,6 +608,7 @@ def compute_metrics_from_merged_outputs(
         scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
         input_configs: Input configurations restricting which tile-input folders and scene point clouds are
             considered during metric computation.
+        config_names: Optional configuration names restricting which merged-output subfolders are considered.
         merged_output_format: File extension of saved merged outputs.
         target_file_suffix: Preferred suffix of target point cloud files.
         full_point_cloud_instance_target_column: Instance target column in the target point clouds.
@@ -634,6 +636,7 @@ def compute_metrics_from_merged_outputs(
         raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
 
     relevant_inputs = [_safe_path_name(input_config["name"]) for input_config in input_configs]
+    relevant_configs = None if config_names is None else {_safe_path_name(config_name) for config_name in config_names}
 
     metric_jobs = []
 
@@ -642,6 +645,8 @@ def compute_metrics_from_merged_outputs(
             continue
 
         for group_output_dir in sorted([path for path in tile_input_dir.iterdir() if path.is_dir()]):
+            if relevant_configs is not None and group_output_dir.name not in relevant_configs:
+                continue
             prediction_paths = sorted(group_output_dir.glob(f"*.{merged_output_format}"))
             if prediction_paths:
                 metric_jobs.append(
@@ -704,6 +709,7 @@ def compute_metrics_from_merged_outputs(
     per_file_metrics = pd.concat([result["per_file_metrics"] for result in metric_results], ignore_index=True)
     per_input_metrics = pd.concat([result["total_metrics"] for result in metric_results], ignore_index=True)
 
+    assert len(per_input_metrics) == len(metric_job_args)
     # aggregate metrics across inputs
     overall_metrics = aggregate_metric_rows(
         per_input_metrics,
@@ -886,6 +892,7 @@ def evaluate_tile_merging_sweep(
         merged_output_folder=merged_output_folder,
         scene_point_cloud_folder=scene_point_cloud_folder,
         input_configs=input_configs,
+        config_names=[config["name"] for config in tile_merger_configurations],
         merged_output_format=merged_output_format,
         target_file_suffix=target_file_suffix,
         full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
