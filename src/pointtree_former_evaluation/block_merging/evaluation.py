@@ -335,7 +335,7 @@ def merge_tiles_for_scene_point_cloud(
         has_prediction[point_indices] = True
 
     if not has_prediction.all():
-        raise ValueError("Encountered incomplete prediction.")
+        raise ValueError(f"Encountered incomplete prediction for {tile_folder}.")
 
     full_resolution_prediction = merged_instance_ids[scene_inverse_indices]
 
