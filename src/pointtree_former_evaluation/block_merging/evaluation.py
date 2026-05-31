@@ -18,7 +18,7 @@ from typing import Any, Iterable, Optional, Union
 
 import numpy as np
 import pandas as pd
-from pointtorch import read
+from pointtorch import PointCloud, read
 from pointtorch.operations.numpy import make_labels_consecutive, voxel_downsampling
 import torch
 
@@ -72,12 +72,12 @@ def build_input_configs(
 
     Args:
         tile_input_folders: Iterable of folders containing per-scene tile subfolders.
-        tile_width: Optional tile width shared by all input folders.
-        tile_stride: Optional tile stride shared by all input folders.
+        tile_width: Tile width shared by all input folders.
+        tile_stride: Tile stride shared by all input folders.
 
     Returns:
-        List of dictionaries containing at least :code:`"name"` and :code:`"tile_input_folder"`. If
-        :code:`tile_width` or :code:`tile_stride` are provided, they are added to every configuration as well.
+        List of dictionaries containing at least :code:`"name"` and :code:`"tile_input_folder"`. The shared
+        :code:`tile_width` and :code:`tile_stride` are added to every configuration as well.
     """
 
     paths = [Path(tile_input_folder) for tile_input_folder in tile_input_folders]
@@ -173,8 +173,22 @@ def tile_overlap_mask(
     return np.logical_and(tile_is_in_overlap, has_neighboring_side_overlap)
 
 
+def crop_tile_to_width(
+    tile: PointCloud,
+    *,
+    tile_center: np.ndarray,
+    tile_width: float,
+) -> PointCloud:
+    """Crop a tile to a centered square with the requested width."""
+
+    crop_radius = tile_width / 2
+    local_xy = np.abs(tile[["x", "y"]].to_numpy(dtype=np.float64) - tile_center.reshape(1, 2))
+    crop_mask = np.logical_and(local_xy[:, 0] <= crop_radius, local_xy[:, 1] <= crop_radius)
+    return tile.loc[crop_mask]
+
+
 def tile_buffer_mask(
-    tile: Any,
+    tile: PointCloud,
     *,
     tile_center: np.ndarray,
     tile_width: float,
@@ -203,6 +217,7 @@ def merge_tiles_for_scene_point_cloud(
     tile_indices_column: str,
     tile_width: float,
     tile_stride: float,
+    crop_tiles_to_width: bool = False,
     buffer_width: Optional[float] = None,
     voxel_size: Optional[float] = None,
     invalid_instance_id: int,
@@ -224,8 +239,11 @@ def merge_tiles_for_scene_point_cloud(
             cloud.
         tile_width: Width of one tile in the scene coordinate system.
         tile_stride: Stride between adjacent tile centers in the scene coordinate system.
+        crop_tiles_to_width: If :code:`True`, crop each input tile to a centered square with the requested
+            :code:`tile_width` before merging.
         buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` and :code:`is_in_center` from the
-            tile geometry. If :code:`None`, the stored tile columns are used as-is.
+            tile geometry. If :code:`crop_tiles_to_width` is enabled, :code:`buffer_width` must also be provided and
+            is computed from the cropped tiles. Otherwise, if :code:`None`, the stored tile columns are used as-is.
         voxel_size: Optional voxel size used to downsample each tile before merging. Metrics remain full-resolution.
         invalid_instance_id: Instance ID used for points without a merged prediction.
         scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point cloud that should be treated
@@ -239,6 +257,9 @@ def merge_tiles_for_scene_point_cloud(
         2. The loaded scene-level point cloud object used as the output template.
         3. Boolean mask indicating which full-cloud points lie in any tile overlap region.
     """
+
+    if crop_tiles_to_width and buffer_width is None:
+        raise ValueError("'buffer_width' must be specified when 'crop_tiles_to_width' is enabled.")
 
     scene_point_cloud_path = get_scene_point_cloud_path(tile_folder, scene_point_cloud_folder, target_file_suffix)
     scene_point_cloud = read(scene_point_cloud_path, columns=["x", "y", "z", full_point_cloud_instance_target_column])
@@ -274,20 +295,24 @@ def merge_tiles_for_scene_point_cloud(
 
     for tile_path in tile_paths:
         tile = read(tile_path)
+        if crop_tiles_to_width:
+            tile = crop_tile_to_width(tile, tile_center=tile_centers[tile_path], tile_width=tile_width)
+
         point_indices_full_resolution = tile[tile_indices_column].to_numpy(dtype=np.int64)
         downsampling_mask = selected_scene_point_lookup[point_indices_full_resolution] >= 0
         point_indices = selected_scene_point_lookup[point_indices_full_resolution[downsampling_mask]]
         tile_instance_predictions = tile[instance_prediction_column].to_numpy(dtype=np.int64)[downsampling_mask]
-        tile_is_in_overlap = tile_overlap_mask(
+        tile_metric_is_in_overlap = tile_overlap_mask(
             tile,
             tile_center=tile_centers[tile_path],
             neighbor_presence=neighbor_presence_per_tile[tile_path],
             tile_width=tile_width,
             tile_stride=tile_stride,
         )
+
         is_in_overlap[point_indices_full_resolution] = np.logical_or(
             is_in_overlap[point_indices_full_resolution],
-            tile_is_in_overlap,
+            tile_metric_is_in_overlap,
         )
         tile_dict = {
             "instance_segmentation": tile_instance_predictions,
@@ -310,7 +335,7 @@ def merge_tiles_for_scene_point_cloud(
                 buffer_width=buffer_width,
             )
             tile_dict["is_in_buffer"] = tile_buffer[downsampling_mask]
-            if "is_in_center" not in tile_dict:
+            if "is_in_center" not in tile.columns:
                 tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
             else:
                 tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)[downsampling_mask]
@@ -733,6 +758,7 @@ def evaluate_tile_merging_sweep(
     tile_input_folders: Iterable[Union[str, Path]],
     tile_width: float,
     tile_stride: float,
+    crop_tiles_to_width: bool = False,
     tile_merger_configurations: list[dict[str, Any]],
     scene_point_cloud_folder: Union[str, Path],
     merged_output_folder: Union[str, Path],
@@ -761,7 +787,10 @@ def evaluate_tile_merging_sweep(
         tile_input_folders: Folders containing per-scene tile subfolders. The sweep builds input configurations
             internally from these paths.
         tile_width: Tile width shared by all tile-input folders.
-        tile_stride: Tile stride shared by all tile-input folders.        tile_merger_configurations: Tile-merger configurations passed to :func:`create_tile_merger`.
+        tile_stride: Tile stride shared by all tile-input folders.
+        crop_tiles_to_width: If :code:`True`, every input tile is cropped to a centered square with
+            :code:`tile_width` before merging, and :code:`buffer_width` must also be specified.
+        tile_merger_configurations: Tile-merger configurations passed to :func:`create_tile_merger`.
         scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
         merged_output_folder: Folder where merged outputs are stored or written.
         metrics_output_folder: Optional folder where the resulting metric CSV files are written.
@@ -770,7 +799,8 @@ def evaluate_tile_merging_sweep(
         instance_prediction_column: Prediction column to read from tile files before merging.
         tile_instance_target_column: Optional tile-level target column forwarded to the merger when present.
         tile_indices_column: Column containing original point indices for tile points.
-        buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` for each tile during merging.
+        buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` for each tile during merging. This
+            is required when :code:`crop_tiles_to_width` is enabled and is then computed from the cropped tiles.
         voxel_size: Optional voxel size used to downsample each tile for merging while keeping full-resolution metrics.
         full_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
         invalid_instance_id: Instance ID used for invalid or missing predictions.
@@ -797,6 +827,8 @@ def evaluate_tile_merging_sweep(
 
     if num_parallel_runs < 1:
         raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
+    if crop_tiles_to_width and buffer_width is None:
+        raise ValueError("'buffer_width' must be specified when 'crop_tiles_to_width' is enabled.")
 
     if not recompute_metrics_only:
         merge_tasks: list[dict[str, Any]] = []
@@ -868,6 +900,7 @@ def evaluate_tile_merging_sweep(
                     tile_instance_target_column=tile_instance_target_column,
                     tile_indices_column=tile_indices_column,
                     tile_width=task["tile_width"],
+                    crop_tiles_to_width=crop_tiles_to_width,
                     tile_stride=task["tile_stride"],
                     buffer_width=buffer_width,
                     voxel_size=voxel_size,
