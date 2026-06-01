@@ -205,6 +205,31 @@ def tile_buffer_mask(
     return (local_xy >= buffer_radius).any(axis=-1)
 
 
+def filter_small_instances(
+    instance_ids: np.ndarray,
+    *,
+    minimum_instance_size: Optional[int],
+    invalid_instance_id: int,
+) -> np.ndarray:
+    """Set predicted instances below the minimum size to the invalid instance ID."""
+
+    if minimum_instance_size is None or minimum_instance_size <= 1:
+        return instance_ids
+
+    valid_mask = instance_ids != invalid_instance_id
+    if not valid_mask.any():
+        return instance_ids
+
+    instance_labels, instance_counts = np.unique(instance_ids[valid_mask], return_counts=True)
+    small_instance_labels = instance_labels[instance_counts < minimum_instance_size]
+    if len(small_instance_labels) == 0:
+        return instance_ids
+
+    filtered_instance_ids = instance_ids.copy()
+    filtered_instance_ids[np.isin(filtered_instance_ids, small_instance_labels)] = invalid_instance_id
+    return filtered_instance_ids
+
+
 def merge_tiles_for_scene_point_cloud(
     *,
     tile_folder: Path,
@@ -220,6 +245,7 @@ def merge_tiles_for_scene_point_cloud(
     crop_tiles_to_width: bool = False,
     buffer_width: Optional[float] = None,
     voxel_size: Optional[float] = None,
+    minimum_instance_size: Optional[int] = None,
     invalid_instance_id: int,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
@@ -245,6 +271,8 @@ def merge_tiles_for_scene_point_cloud(
             tile geometry. If :code:`crop_tiles_to_width` is enabled, :code:`buffer_width` must also be provided and
             is computed from the cropped tiles. Otherwise, if :code:`None`, the stored tile columns are used as-is.
         voxel_size: Optional voxel size used to downsample each tile before merging. Metrics remain full-resolution.
+        minimum_instance_size: Optional minimum number of points an instance must contain in the downsampled merged
+            point cloud. Smaller instances are reassigned to :code:`invalid_instance_id` before metrics are computed.
         invalid_instance_id: Instance ID used for points without a merged prediction.
         scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point cloud that should be treated
             as invalid while normalizing target labels.
@@ -362,6 +390,11 @@ def merge_tiles_for_scene_point_cloud(
     if not has_prediction.all():
         raise ValueError(f"Encountered incomplete prediction for {tile_folder}.")
 
+    merged_instance_ids = filter_small_instances(
+        merged_instance_ids,
+        minimum_instance_size=minimum_instance_size,
+        invalid_instance_id=invalid_instance_id,
+    )
     full_resolution_prediction = merged_instance_ids[scene_inverse_indices]
 
     return full_resolution_prediction, scene_point_cloud, is_in_overlap
@@ -904,6 +937,7 @@ def evaluate_tile_merging_sweep(
                     tile_stride=task["tile_stride"],
                     buffer_width=buffer_width,
                     voxel_size=voxel_size,
+                    minimum_instance_size=task["tile_merger_config"]["minimum_instance_size"],
                     invalid_instance_id=invalid_instance_id,
                     scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
                     scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
