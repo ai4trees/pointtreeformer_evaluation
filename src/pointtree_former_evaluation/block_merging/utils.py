@@ -3,6 +3,7 @@
 __all__ = [
     "tile_grid_index",
     "get_tile_paths",
+    "get_full_resolution_tile_path",
     "load_tile_centers",
     "get_scene_point_cloud_path",
     "merged_output_path",
@@ -43,10 +44,19 @@ def get_tile_paths(folder: Path) -> list[Path]:
         [
             file_path
             for file_path in folder.iterdir()
-            if file_path.is_file() and file_path.suffix in supported_suffixes and "tile_" in file_path.stem
+            if file_path.is_file()
+            and file_path.suffix in supported_suffixes
+            and "tile_" in file_path.stem
+            and "tile_full_" not in file_path.stem
         ],
         key=tile_grid_index,
     )
+
+
+def get_full_resolution_tile_path(tile_path: Path) -> Path:
+    """Return the companion full-resolution tile path for a downsampled tile file."""
+
+    return tile_path.with_name(tile_path.name.replace("tile_", "tile_full_", 1))
 
 
 def load_tile_centers(tile_paths: list[Path]) -> dict[Path, np.ndarray]:
@@ -157,4 +167,5 @@ def save_merged_point_cloud(
     merged_point_cloud = scene_point_cloud.copy()
     merged_point_cloud["instance_segmentation_prediction"] = instance_labels
     merged_point_cloud["is_in_overlap"] = is_in_overlap.astype(np.uint8)
+    merged_point_cloud["is_in_downsampled"] = is_in_overlap.astype(np.uint8)
     merged_point_cloud.to(output_path)

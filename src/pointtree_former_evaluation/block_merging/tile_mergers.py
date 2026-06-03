@@ -9,7 +9,6 @@ from typing import Any
 from pointtorch_dev.models.tile_mergers import (
     DefaultTileMerger,
     ForAiNetOverlapBasedTileMerger,
-    GroundTruthBasedTileMerger,
     OverlapBasedTileMerger,
 )
 
@@ -18,7 +17,7 @@ def create_tile_merger(
     *,
     config: dict[str, Any],
     invalid_instance_id: int,
-) -> DefaultTileMerger | OverlapBasedTileMerger | ForAiNetOverlapBasedTileMerger | GroundTruthBasedTileMerger:
+) -> DefaultTileMerger | OverlapBasedTileMerger | ForAiNetOverlapBasedTileMerger:
     """
     Create a tile merger instance from a serialized configuration dictionary.
 
@@ -36,12 +35,10 @@ def create_tile_merger(
     merger_type = config.get("type", "pointtorch")
 
     if merger_type == "pointtorch":
-        merger = OverlapBasedTileMerger(**config_kwargs)
+        merger = OverlapBasedTileMerger(invalid_instance_id=invalid_instance_id, **config_kwargs)
     elif merger_type == "default":
         merger = DefaultTileMerger()
-    elif merger_type == "ground_truth":
-        merger = GroundTruthBasedTileMerger(invalid_instance_id=invalid_instance_id, **config_kwargs)
     else:
-        merger = ForAiNetOverlapBasedTileMerger(**config_kwargs)
+        merger = ForAiNetOverlapBasedTileMerger(invalid_instance_id=invalid_instance_id, **config_kwargs)
 
     return merger

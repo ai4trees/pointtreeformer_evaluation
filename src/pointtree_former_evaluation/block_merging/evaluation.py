@@ -19,13 +19,13 @@ from typing import Any, Iterable, Optional, Union
 import numpy as np
 import pandas as pd
 from pointtorch import PointCloud, read
-from pointtorch.operations.numpy import make_labels_consecutive, voxel_downsampling
+from pointtorch.operations.numpy import make_labels_consecutive
+from pointtorch.operations.torch import knn_search
 import torch
 
 from pointtorch_dev.models.tile_mergers import (
     DefaultTileMerger,
     ForAiNetOverlapBasedTileMerger,
-    GroundTruthBasedTileMerger,
     OverlapBasedTileMerger,
 )
 
@@ -33,6 +33,7 @@ from ..metrics import create_metrics, metric_columns as evaluation_metric_column
 from .tile_mergers import create_tile_merger
 from .utils import (
     _safe_path_name,
+    get_full_resolution_tile_path,
     get_scene_point_cloud_path,
     get_tile_paths,
     load_tile_centers,
@@ -230,21 +231,69 @@ def filter_small_instances(
     return filtered_instance_ids
 
 
+def upsample_instance_predictions(
+    scene_point_cloud: PointCloud,
+    *,
+    downsampled_instance_ids: np.ndarray,
+    has_prediction: np.ndarray,
+    invalid_instance_id: int,
+) -> np.ndarray:
+    """Upsample downsampled instance predictions to the full-resolution scene point cloud."""
+
+    voxel_index = scene_point_cloud["voxel_index"].to_numpy(dtype=np.int64)
+    is_in_downsampled = scene_point_cloud["is_in_downsampled"].to_numpy(dtype=bool)
+    representative_indices = np.flatnonzero(is_in_downsampled)
+    representative_voxel_indices = voxel_index[representative_indices]
+
+    if len(downsampled_instance_ids) != len(representative_indices):
+        raise ValueError("The number of downsampled predictions does not match the scene point cloud representatives.")
+
+    num_voxels = int(voxel_index.max()) + 1 if len(voxel_index) > 0 else 0
+    representative_index_per_voxel = np.full(num_voxels, fill_value=-1, dtype=np.int64)
+    representative_index_per_voxel[representative_voxel_indices[has_prediction]] = np.flatnonzero(has_prediction)
+
+    filled_instance_ids = downsampled_instance_ids.copy()
+    predicted_positions = np.flatnonzero(has_prediction)
+    missing_positions = np.flatnonzero(~has_prediction)
+
+    assert len(predicted_positions) > 0
+
+    if len(missing_positions) > 0:
+        xyz = scene_point_cloud.xyz()
+        neighbor_indices, _ = knn_search(
+            torch.from_numpy(xyz[representative_indices[predicted_positions]]).to(torch.float32),
+            torch.from_numpy(xyz[representative_indices[missing_positions]]).to(torch.float32),
+            torch.zeros(len(predicted_positions), dtype=torch.long),
+            torch.zeros(len(missing_positions), dtype=torch.long),
+            torch.tensor([len(predicted_positions)], dtype=torch.long),
+            torch.tensor([len(missing_positions)], dtype=torch.long),
+            k=1,
+        )
+        representative_index_per_voxel[representative_voxel_indices[missing_positions]] = predicted_positions[
+            neighbor_indices.flatten().cpu().numpy()
+        ]
+
+    if np.any(representative_index_per_voxel == -1):
+        raise RuntimeError("Failed to determine representative labels for all voxels.")
+
+    return filled_instance_ids[representative_index_per_voxel[voxel_index]]
+
+
 def merge_tiles_for_scene_point_cloud(
     *,
     tile_folder: Path,
-    merger: DefaultTileMerger | OverlapBasedTileMerger | ForAiNetOverlapBasedTileMerger | GroundTruthBasedTileMerger,
+    merger: DefaultTileMerger | OverlapBasedTileMerger | ForAiNetOverlapBasedTileMerger,
     scene_point_cloud_folder: Path,
     target_file_suffix: str,
-    full_point_cloud_instance_target_column: str,
+    scene_point_cloud_instance_target_column: str,
     instance_prediction_column: str,
     tile_instance_target_column: str,
     tile_indices_column: str,
+    full_resolution_tile_indices_column: str,
     tile_width: float,
     tile_stride: float,
     crop_tiles_to_width: bool = False,
     buffer_width: Optional[float] = None,
-    voxel_size: Optional[float] = None,
     minimum_instance_size: Optional[int] = None,
     invalid_instance_id: int,
     scene_point_cloud_invalid_instance_id: int = 0,
@@ -258,11 +307,13 @@ def merge_tiles_for_scene_point_cloud(
         merger: Tile merger.
         scene_point_cloud_folder: Folder containing the corresponding untiled scene-level point clouds.
         target_file_suffix: Preferred suffix of target point cloud files.
-        full_point_cloud_instance_target_column: Instance target column in the scene-level target point cloud.
+        scene_point_cloud_instance_target_column: Instance target column in the scene-level target point cloud.
         instance_prediction_column: Prediction column to read from each tile.
         tile_instance_target_column: Optional tile-level target column that is forwarded to the merger when present.
         tile_indices_column: Column containing the original point indices of each tile point in the scene-level point
             cloud.
+        full_resolution_tile_indices_column: Column containing the original point indices of each full-resolution tile
+            point in the scene-level point cloud.
         tile_width: Width of one tile in the scene coordinate system.
         tile_stride: Stride between adjacent tile centers in the scene coordinate system.
         crop_tiles_to_width: If :code:`True`, crop each input tile to a centered square with the requested
@@ -270,7 +321,6 @@ def merge_tiles_for_scene_point_cloud(
         buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` and :code:`is_in_center` from the
             tile geometry. If :code:`crop_tiles_to_width` is enabled, :code:`buffer_width` must also be provided and
             is computed from the cropped tiles. Otherwise, if :code:`None`, the stored tile columns are used as-is.
-        voxel_size: Optional voxel size used to downsample each tile before merging. Metrics remain full-resolution.
         minimum_instance_size: Optional minimum number of points an instance must contain in the downsampled merged
             point cloud. Smaller instances are reassigned to :code:`invalid_instance_id` before metrics are computed.
         invalid_instance_id: Instance ID used for points without a merged prediction.
@@ -290,26 +340,22 @@ def merge_tiles_for_scene_point_cloud(
         raise ValueError("'buffer_width' must be specified when 'crop_tiles_to_width' is enabled.")
 
     scene_point_cloud_path = get_scene_point_cloud_path(tile_folder, scene_point_cloud_folder, target_file_suffix)
-    scene_point_cloud = read(scene_point_cloud_path, columns=["x", "y", "z", full_point_cloud_instance_target_column])
-    scene_point_cloud[full_point_cloud_instance_target_column] = _normalize_target_labels(
-        scene_point_cloud[full_point_cloud_instance_target_column].to_numpy(),
+    scene_point_cloud = read(
+        scene_point_cloud_path,
+        columns=["x", "y", "z", "is_in_downsampled", "voxel_index", scene_point_cloud_instance_target_column],
+    )
+    scene_point_cloud[scene_point_cloud_instance_target_column] = _normalize_target_labels(
+        scene_point_cloud[scene_point_cloud_instance_target_column].to_numpy(),
         invalid_instance_id=scene_point_cloud_invalid_instance_id,
         unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
     )
 
-    if voxel_size is None:
-        selected_scene_point_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
-        scene_inverse_indices = np.arange(len(scene_point_cloud), dtype=np.int64)
-    else:
-        print(f"Downsampling with voxel size {voxel_size}")
-        _, selected_scene_point_indices, scene_inverse_indices = voxel_downsampling(
-            scene_point_cloud.xyz(),
-            voxel_size,
-            point_aggregation="nearest_neighbor",
-        )
+    selected_scene_point_indices = np.flatnonzero(scene_point_cloud["is_in_downsampled"].to_numpy(dtype=bool))
 
     selected_scene_point_lookup = np.full(len(scene_point_cloud), fill_value=-1, dtype=np.int64)
-    selected_scene_point_lookup[selected_scene_point_indices] = np.arange(len(selected_scene_point_indices), dtype=np.int64)
+    selected_scene_point_lookup[selected_scene_point_indices] = np.arange(
+        len(selected_scene_point_indices), dtype=np.int64
+    )
 
     merged_instance_ids = np.full(len(selected_scene_point_indices), fill_value=invalid_instance_id, dtype=np.int64)
     has_prediction = np.zeros(len(selected_scene_point_indices), dtype=bool)
@@ -323,37 +369,44 @@ def merge_tiles_for_scene_point_cloud(
 
     for tile_path in tile_paths:
         tile = read(tile_path)
+        full_resolution_tile = read(get_full_resolution_tile_path(tile_path))
         if crop_tiles_to_width:
             tile = crop_tile_to_width(tile, tile_center=tile_centers[tile_path], tile_width=tile_width)
+            full_resolution_tile = crop_tile_to_width(
+                full_resolution_tile,
+                tile_center=tile_centers[tile_path],
+                tile_width=tile_width,
+            )
 
-        point_indices_full_resolution = tile[tile_indices_column].to_numpy(dtype=np.int64)
-        downsampling_mask = selected_scene_point_lookup[point_indices_full_resolution] >= 0
-        point_indices = selected_scene_point_lookup[point_indices_full_resolution[downsampling_mask]]
-        tile_instance_predictions = tile[instance_prediction_column].to_numpy(dtype=np.int64)[downsampling_mask]
+        point_indices = tile[tile_indices_column].to_numpy(dtype=np.int64)
+        point_indices = selected_scene_point_lookup[point_indices]
+
+        tile_instance_predictions = tile[instance_prediction_column].to_numpy(dtype=np.int64)
         tile_metric_is_in_overlap = tile_overlap_mask(
-            tile,
+            full_resolution_tile,
             tile_center=tile_centers[tile_path],
             neighbor_presence=neighbor_presence_per_tile[tile_path],
             tile_width=tile_width,
             tile_stride=tile_stride,
         )
 
-        is_in_overlap[point_indices_full_resolution] = np.logical_or(
-            is_in_overlap[point_indices_full_resolution],
+        full_resolution_point_indices = full_resolution_tile[full_resolution_tile_indices_column].to_numpy(
+            dtype=np.int64
+        )
+        is_in_overlap[full_resolution_point_indices] = np.logical_or(
+            is_in_overlap[full_resolution_point_indices],
             tile_metric_is_in_overlap,
         )
         tile_dict = {
             "instance_segmentation": tile_instance_predictions,
             "indices": point_indices,
             "is_in_overlap": np.logical_and(
-                tile["is_in_overlap"].to_numpy(dtype=bool)[downsampling_mask],
+                tile["is_in_overlap"].to_numpy(dtype=bool),
                 has_prediction[point_indices],
             ),
         }
         if tile_instance_target_column in tile.columns:
-            tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)[
-                downsampling_mask
-            ]
+            tile_dict[tile_instance_target_column] = tile[tile_instance_target_column].to_numpy(dtype=np.int64)
 
         if buffer_width is not None:
             tile_buffer = tile_buffer_mask(
@@ -362,22 +415,22 @@ def merge_tiles_for_scene_point_cloud(
                 tile_width=tile_width,
                 buffer_width=buffer_width,
             )
-            tile_dict["is_in_buffer"] = tile_buffer[downsampling_mask]
+            tile_dict["is_in_buffer"] = tile_buffer
             if "is_in_center" not in tile.columns:
                 tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
             else:
-                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)[downsampling_mask]
+                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
         else:
             if "is_in_center" in tile.columns:
-                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)[downsampling_mask]
+                tile_dict["is_in_center"] = tile["is_in_center"].to_numpy(dtype=bool)
             if "is_in_buffer" in tile.columns:
-                tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)[downsampling_mask]
+                tile_dict["is_in_buffer"] = tile["is_in_buffer"].to_numpy(dtype=bool)
             if "is_in_center" not in tile_dict and "is_in_buffer" in tile_dict:
                 tile_dict["is_in_center"] = np.logical_not(tile_dict["is_in_buffer"])
 
         for key in merger.additional_state_arrays():
             if key in tile.columns:
-                tile_dict[key] = tile[key].to_numpy()[downsampling_mask]
+                tile_dict[key] = tile[key].to_numpy()
 
         merger.merge_tiles(
             "instance_segmentation",
@@ -387,15 +440,17 @@ def merge_tiles_for_scene_point_cloud(
         )
         has_prediction[point_indices] = True
 
-    if not has_prediction.all():
-        raise ValueError(f"Encountered incomplete prediction for {tile_folder}.")
-
     merged_instance_ids = filter_small_instances(
         merged_instance_ids,
         minimum_instance_size=minimum_instance_size,
         invalid_instance_id=invalid_instance_id,
     )
-    full_resolution_prediction = merged_instance_ids[scene_inverse_indices]
+    full_resolution_prediction = upsample_instance_predictions(
+        scene_point_cloud,
+        downsampled_instance_ids=merged_instance_ids,
+        has_prediction=has_prediction,
+        invalid_instance_id=invalid_instance_id,
+    )
 
     return full_resolution_prediction, scene_point_cloud, is_in_overlap
 
@@ -488,7 +543,7 @@ def _compute_prediction_group_metrics(
     total_cache_path: Union[str, Path],
     scene_point_cloud_folder: Union[str, Path],
     target_file_suffix: str,
-    full_point_cloud_instance_target_column: str,
+    scene_point_cloud_instance_target_column: str,
     prediction_column: str,
     invalid_instance_id: int,
     unlabeled_instance_id: Optional[int],
@@ -534,7 +589,7 @@ def _compute_prediction_group_metrics(
             prediction_path=prediction_path,
             scene_point_cloud_folder=scene_point_cloud_folder,
             target_file_suffix=target_file_suffix,
-            scene_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+            scene_point_cloud_instance_target_column=scene_point_cloud_instance_target_column,
             prediction_column=prediction_column,
             scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
             scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
@@ -592,10 +647,7 @@ def _compute_prediction_group_metrics(
         "config_name": config_name,
     }
     total_metric_row.update(
-        {
-            metric_name: float(metric_value.item())
-            for metric_name, metric_value in total_metrics.compute().items()
-        }
+        {metric_name: float(metric_value.item()) for metric_name, metric_value in total_metrics.compute().items()}
     )
     total_metric_row.update(
         {
@@ -649,7 +701,7 @@ def compute_metrics_from_merged_outputs(
     config_names: Optional[Iterable[str]] = None,
     merged_output_format: str = "laz",
     target_file_suffix: str = ".ply",
-    full_point_cloud_instance_target_column: str = "treeID",
+    scene_point_cloud_instance_target_column: str = "treeID",
     prediction_column: str = "instance_segmentation_prediction",
     invalid_instance_id: int = -1,
     unlabeled_instance_id: Optional[int] = None,
@@ -670,7 +722,7 @@ def compute_metrics_from_merged_outputs(
         config_names: Optional configuration names restricting which merged-output subfolders are considered.
         merged_output_format: File extension of saved merged outputs.
         target_file_suffix: Preferred suffix of target point cloud files.
-        full_point_cloud_instance_target_column: Instance target column in the target point clouds.
+        scene_point_cloud_instance_target_column: Instance target column in the target point clouds.
         prediction_column: Prediction column in the merged output files.
         invalid_instance_id: Instance ID used for invalid or missing predictions.
         unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
@@ -717,7 +769,7 @@ def compute_metrics_from_merged_outputs(
                         "total_cache_path": group_output_dir / "metrics_total.csv",
                         "scene_point_cloud_folder": scene_point_cloud_folder,
                         "target_file_suffix": target_file_suffix,
-                        "full_point_cloud_instance_target_column": full_point_cloud_instance_target_column,
+                        "scene_point_cloud_instance_target_column": scene_point_cloud_instance_target_column,
                         "prediction_column": prediction_column,
                         "invalid_instance_id": invalid_instance_id,
                         "unlabeled_instance_id": unlabeled_instance_id,
@@ -744,7 +796,7 @@ def compute_metrics_from_merged_outputs(
         "total_cache_path",
         "scene_point_cloud_folder",
         "target_file_suffix",
-        "full_point_cloud_instance_target_column",
+        "scene_point_cloud_instance_target_column",
         "prediction_column",
         "invalid_instance_id",
         "unlabeled_instance_id",
@@ -801,9 +853,9 @@ def evaluate_tile_merging_sweep(
     instance_prediction_column: str = "instance_segmentation",
     tile_instance_target_column: str = "instance_segmentation_target",
     tile_indices_column: str = "indices",
+    full_resolution_tile_indices_column: str = "point_indices",
     buffer_width: Optional[float] = None,
-    voxel_size: Optional[float] = None,
-    full_point_cloud_instance_target_column: str = "treeID",
+    scene_point_cloud_instance_target_column: str = "treeID",
     invalid_instance_id: int = -1,
     unlabeled_instance_id: Optional[int] = None,
     scene_point_cloud_invalid_instance_id: int = 0,
@@ -832,10 +884,11 @@ def evaluate_tile_merging_sweep(
         instance_prediction_column: Prediction column to read from tile files before merging.
         tile_instance_target_column: Optional tile-level target column forwarded to the merger when present.
         tile_indices_column: Column containing original point indices for tile points.
+        full_resolution_tile_indices_column: Column containing original point indices for points in the companion
+            full-resolution :code:`tile_full_*` files.
         buffer_width: Optional buffer width used to recompute :code:`is_in_buffer` for each tile during merging. This
             is required when :code:`crop_tiles_to_width` is enabled and is then computed from the cropped tiles.
-        voxel_size: Optional voxel size used to downsample each tile for merging while keeping full-resolution metrics.
-        full_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
+        scene_point_cloud_instance_target_column: Instance target column in the scene-level target point clouds.
         invalid_instance_id: Instance ID used for invalid or missing predictions.
         unlabeled_instance_id: Optional target instance ID that should be excluded from evaluation.
         scene_point_cloud_invalid_instance_id: Instance ID in the scene-level target point clouds that should be
@@ -928,16 +981,16 @@ def evaluate_tile_merging_sweep(
                     merger=merger,
                     scene_point_cloud_folder=scene_point_cloud_folder,
                     target_file_suffix=target_file_suffix,
-                    full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+                    scene_point_cloud_instance_target_column=scene_point_cloud_instance_target_column,
                     instance_prediction_column=instance_prediction_column,
                     tile_instance_target_column=tile_instance_target_column,
                     tile_indices_column=tile_indices_column,
+                    full_resolution_tile_indices_column=full_resolution_tile_indices_column,
                     tile_width=task["tile_width"],
                     crop_tiles_to_width=crop_tiles_to_width,
                     tile_stride=task["tile_stride"],
                     buffer_width=buffer_width,
-                    voxel_size=voxel_size,
-                    minimum_instance_size=task["tile_merger_config"]["minimum_instance_size"],
+                    minimum_instance_size=task["tile_merger_config"].get("minimum_instance_size"),
                     invalid_instance_id=invalid_instance_id,
                     scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
                     scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
@@ -963,7 +1016,7 @@ def evaluate_tile_merging_sweep(
         config_names=[config["name"] for config in tile_merger_configurations],
         merged_output_format=merged_output_format,
         target_file_suffix=target_file_suffix,
-        full_point_cloud_instance_target_column=full_point_cloud_instance_target_column,
+        scene_point_cloud_instance_target_column=scene_point_cloud_instance_target_column,
         prediction_column="instance_segmentation_prediction",
         invalid_instance_id=invalid_instance_id,
         unlabeled_instance_id=unlabeled_instance_id,
@@ -971,7 +1024,7 @@ def evaluate_tile_merging_sweep(
         scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
         detection_metric_matching_method=detection_metric_matching_method,
         segmentation_metric_matching_method=segmentation_metric_matching_method,
-        num_parallel_runs=1,#  num_parallel_runs,
+        num_parallel_runs=1,  #  num_parallel_runs,
     )
 
     if metrics_output_folder is not None:
