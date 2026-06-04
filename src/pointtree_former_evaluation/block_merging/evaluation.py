@@ -39,7 +39,6 @@ from .utils import (
     load_tile_centers,
     merged_output_path,
     save_merged_point_cloud,
-    tile_grid_index,
 )
 
 
@@ -119,22 +118,42 @@ def _normalize_target_labels(
     return target_labels
 
 
-def _neighbor_presence_per_tile(tile_paths: list[Path]) -> dict[Path, dict[str, bool]]:
-    """Infer whether each tile has left/right/bottom/top neighbors from tile indices in filenames."""
+def _neighbor_presence_per_tile(
+    tile_centers: dict[Path, np.ndarray],
+    *,
+    tile_stride: float,
+) -> dict[Path, dict[str, bool]]:
+    """Infer whether each tile has left/right/bottom/top neighbors from tile center coordinates."""
 
-    if not tile_paths:
+    if not tile_centers:
         return {}
 
-    tile_indices = {tile_path: tile_grid_index(tile_path) for tile_path in tile_paths}
-    present_indices = set(tile_indices.values())
-
+    tolerance = max(abs(tile_stride) * 1e-4, 1e-4)
     neighbor_presence = {}
-    for tile_path, (tile_x, tile_y) in tile_indices.items():
+
+    for tile_path, tile_center in tile_centers.items():
+        center_deltas = [
+            other_tile_center - tile_center
+            for other_tile_path, other_tile_center in tile_centers.items()
+            if other_tile_path != tile_path
+        ]
+        if len(center_deltas) == 0:
+            neighbor_presence[tile_path] = {
+                "left": False,
+                "right": False,
+                "bottom": False,
+                "top": False,
+            }
+            continue
+        center_deltas = np.vstack(center_deltas)
+
+        same_row = np.isclose(center_deltas[:, 1], 0.0, atol=tolerance)
+        same_column = np.isclose(center_deltas[:, 0], 0.0, atol=tolerance)
         neighbor_presence[tile_path] = {
-            "left": (tile_x - 1, tile_y) in present_indices,
-            "right": (tile_x + 1, tile_y) in present_indices,
-            "bottom": (tile_x, tile_y - 1) in present_indices,
-            "top": (tile_x, tile_y + 1) in present_indices,
+            "left": np.any(np.logical_and(same_row, np.isclose(center_deltas[:, 0], -tile_stride, atol=tolerance))),
+            "right": np.any(np.logical_and(same_row, np.isclose(center_deltas[:, 0], tile_stride, atol=tolerance))),
+            "bottom": np.any(np.logical_and(same_column, np.isclose(center_deltas[:, 1], -tile_stride, atol=tolerance))),
+            "top": np.any(np.logical_and(same_column, np.isclose(center_deltas[:, 1], tile_stride, atol=tolerance))),
         }
 
     return neighbor_presence
@@ -365,7 +384,7 @@ def merge_tiles_for_scene_point_cloud(
     }
     tile_paths = get_tile_paths(tile_folder)
     tile_centers = load_tile_centers(tile_paths)
-    neighbor_presence_per_tile = _neighbor_presence_per_tile(tile_paths)
+    neighbor_presence_per_tile = _neighbor_presence_per_tile(tile_centers, tile_stride=tile_stride)
 
     for tile_path in tile_paths:
         tile = read(tile_path)

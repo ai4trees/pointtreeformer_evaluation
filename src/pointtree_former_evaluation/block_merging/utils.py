@@ -27,7 +27,7 @@ def tile_grid_index(tile_path: Path) -> tuple[int, int]:
 
 def get_tile_paths(folder: Path) -> list[Path]:
     """
-    Return all tile files in a folder sorted by their tile indices.
+    Return all tile files in a folder sorted by their encoded tile IDs.
 
     Args:
         folder: Directory containing tile point cloud files.

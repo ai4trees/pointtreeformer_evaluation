@@ -19,18 +19,23 @@ __all__ = [
     "summarize_tree_mix_metrics",
 ]
 
+from functools import wraps
 from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
 from pointtorch import PointCloud
+import pointtorch_dev.dataloading._variable_point_cloud_loader as variable_point_cloud_loader_module
 from pointtorch_dev.dataloading import PanopticSegmentationLoader
 from pointtorch_dev.transforms import TreeMixer
 from scipy.spatial import KDTree
 import torch
 
-from .utils import as_numpy
+from pointtree_former_evaluation.utils import as_numpy
+
+
+_ORIGINAL_WORKER_INIT_FN = variable_point_cloud_loader_module.worker_init_fn
 
 
 def nearest_distances(points: np.ndarray, reference_points: np.ndarray) -> np.ndarray:
@@ -115,13 +120,16 @@ def get_inserted_instance_metrics(
     invalid_instance_id: int,
     unlabeled_instance_id: Optional[int],
     max_dist_overlap: float,
+    source_dataset_ids_by_index: Optional[list[str]] = None,
 ) -> list[dict[str, Any]]:
     """Return per-inserted-tree metric rows for one tile."""
 
     points = as_numpy(tile["points"])
     instance_ids = as_numpy(tile["instance_segmentation_target"]).astype(np.int64)
     is_swapped = as_numpy(tile["instance_is_swapped"]).astype(bool)
-    source_dataset_ids = as_numpy(tile["source_dataset_id"]).astype(object) if "source_dataset_id" in tile else None
+    source_dataset_indices = (
+        as_numpy(tile["source_dataset_index"]).astype(np.int64) if "source_dataset_index" in tile else None
+    )
 
     inserted_instance_ids = np.unique(instance_ids[is_swapped])
     inserted_instance_ids = inserted_instance_ids[inserted_instance_ids != invalid_instance_id]
@@ -141,11 +149,11 @@ def get_inserted_instance_metrics(
         overlap_mask = distances < max_dist_overlap
 
         source_dataset_id = target_dataset_id
-        if source_dataset_ids is not None:
-            unique_source_ids = pd.unique(source_dataset_ids[inserted_mask])
-            unique_source_ids = [source_id for source_id in unique_source_ids if pd.notna(source_id)]
-            if len(unique_source_ids) > 0:
-                source_dataset_id = str(unique_source_ids[0])
+        if source_dataset_indices is not None and source_dataset_ids_by_index is not None:
+            unique_source_indices = np.unique(source_dataset_indices[inserted_mask])
+            valid_source_indices = unique_source_indices[unique_source_indices >= 0]
+            if len(valid_source_indices) > 0:
+                source_dataset_id = source_dataset_ids_by_index[int(valid_source_indices[0])]
 
         rows.append(
             {
@@ -162,6 +170,26 @@ def get_inserted_instance_metrics(
     return rows
 
 
+def summarize_tile_instance_metrics(instance_rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Aggregate per-inserted-instance metrics into one per-tile row."""
+
+    if len(instance_rows) == 0:
+        return {
+            "num_switched_instances": 0,
+            "overlap_points": 0,
+            "overlap_percentage": np.nan,
+            "distance_mean": np.nan,
+        }
+
+    instance_df = pd.DataFrame(instance_rows)
+    return {
+        "num_switched_instances": int(len(instance_rows)),
+        "overlap_points": int(instance_df["overlap_points"].sum()),
+        "overlap_percentage": float(instance_df["overlap_percentage"].mean()),
+        "distance_mean": float(instance_df["distance_mean"].mean()),
+    }
+
+
 def collect_tree_mix_metrics(
     data_loader: Any,
     *,
@@ -175,8 +203,14 @@ def collect_tree_mix_metrics(
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Iterate over all tiles in a loader and collect TreeMix metrics."""
 
-    if hasattr(data_loader, "set_seed") and sample_random:
+    if hasattr(data_loader, "set_seed"):
         data_loader.set_seed(random_seed)
+
+    source_dataset_ids_by_index: Optional[list[str]] = None
+    datasets = getattr(data_loader, "_datasets", None)
+    if datasets is not None and len(datasets) > 0:
+        tree_mixer = getattr(datasets[0], "tree_mixer", None)
+        source_dataset_ids_by_index = getattr(tree_mixer, "_dataset_ids", None)
 
     per_tile_rows: list[dict[str, Any]] = []
     per_instance_rows: list[dict[str, Any]] = []
@@ -192,14 +226,16 @@ def collect_tree_mix_metrics(
                 invalid_instance_id=invalid_instance_id,
                 unlabeled_instance_id=unlabeled_instance_id,
                 max_dist_overlap=max_dist_overlap,
+                source_dataset_ids_by_index=source_dataset_ids_by_index,
             )
             dataset_id = str(tile.get("dataset_id", "unknown"))
+            tile_metrics = summarize_tile_instance_metrics(instance_rows)
             per_tile_rows.append(
                 {
                     "config": config_name,
                     "tile_index": tile_index,
                     "dataset_id": dataset_id,
-                    "num_switched_instances": int(len(instance_rows)),
+                    **tile_metrics,
                 }
             )
             for row in instance_rows:
@@ -209,7 +245,7 @@ def collect_tree_mix_metrics(
 
 
 def summarize_tree_mix_metrics(per_tile_df: pd.DataFrame, per_instance_df: pd.DataFrame) -> pd.DataFrame:
-    """Summarize average switched-instance and overlap-point counts per variant."""
+    """Summarize average switched-instance and overlap metrics per variant."""
 
     average_switched_instances = (
         per_tile_df.groupby("config", dropna=False)["num_switched_instances"].mean().rename("avg_switched_instances")
@@ -221,7 +257,16 @@ def summarize_tree_mix_metrics(per_tile_df: pd.DataFrame, per_instance_df: pd.Da
         if len(per_instance_df) > 0
         else pd.Series(dtype=float, name="avg_overlap_points_per_inserted_tree")
     )
-    return pd.concat([average_switched_instances, average_overlap_points], axis=1).reset_index()
+    average_overlap_percentage = (
+        per_instance_df.groupby("config", dropna=False)["overlap_percentage"]
+        .mean()
+        .rename("avg_overlap_percentage_per_inserted_tree")
+        if len(per_instance_df) > 0
+        else pd.Series(dtype=float, name="avg_overlap_percentage_per_inserted_tree")
+    )
+    return pd.concat(
+        [average_switched_instances, average_overlap_points, average_overlap_percentage], axis=1
+    ).reset_index()
 
 
 def build_switch_confusion_matrix(per_instance_df: pd.DataFrame, *, config_name: str) -> pd.DataFrame:
@@ -239,7 +284,7 @@ def configure_tree_mix_generated_columns(
     """Return extra columns required for TreeMix source tracking."""
 
     columns = list(extra_columns or [])
-    for column in ["instance_is_swapped", "source_dataset_id", "source_instance_id"]:
+    for column in ["instance_is_swapped", "source_dataset_index", "source_instance_id"]:
         if column not in columns:
             columns.append(column)
     return columns
@@ -260,13 +305,12 @@ def instrument_tree_mixer_sources() -> None:
             switch_in_global_indices, axis=1
         )
         switch_in_dataset_indices = np.argmax(dataset_contains_switch_in_instances, axis=1)
-        source_dataset_ids = np.asarray(self._dataset_ids, dtype=object)[switch_in_dataset_indices]
         source_local_instance_ids = (
             switch_in_global_indices - self._dataset_start_indices[switch_in_dataset_indices]
         ) + self._start_instance_id
 
         tmp_instance_ids = switch_in_instances["tmp_instance_id"].to_numpy(dtype=np.int64)
-        switch_in_instances["source_dataset_id"] = source_dataset_ids[tmp_instance_ids]
+        switch_in_instances["source_dataset_index"] = switch_in_dataset_indices[tmp_instance_ids].astype(np.int64)
         switch_in_instances["source_instance_id"] = source_local_instance_ids[tmp_instance_ids].astype(np.int64)
         return switch_in_instances
 
@@ -282,54 +326,33 @@ def instrument_loader_generated_columns() -> None:
 
     original_create_dataset = PanopticSegmentationLoader._create_dataset
 
-    def _create_dataset_with_tree_mix_columns(
-        self,
-        file_path,
-        file_id,
-        numpy_generator,
-        input_tile_width,
-        input_buffer_width,
-        cache_dir,
-        columns,
-        extra_columns,
-        generated_extra_columns,
-        input_tile_stride,
-        instance_segmentation_target_column,
-        invalid_instance_id,
-        mask_column,
-        overwrite_cache,
-        semantic_segmentation_target_column,
-        transforms,
-        labeling_types,
-        unlabeled_instance_id,
-        dataset_kwargs,
-    ):
-        generated_columns = configure_tree_mix_generated_columns(list(generated_extra_columns or []))
-        return original_create_dataset(
-            self,
-            file_path,
-            file_id,
-            numpy_generator,
-            input_tile_width,
-            input_buffer_width,
-            cache_dir,
-            columns,
-            extra_columns,
-            generated_columns,
-            input_tile_stride,
-            instance_segmentation_target_column,
-            invalid_instance_id,
-            mask_column,
-            overwrite_cache,
-            semantic_segmentation_target_column,
-            transforms,
-            labeling_types,
-            unlabeled_instance_id,
-            dataset_kwargs,
-        )
+    @wraps(original_create_dataset)
+    def _create_dataset(self, *args, **kwargs):
+        extra_columns = configure_tree_mix_generated_columns(list(kwargs.get("extra_columns") or []))
+        generated_columns = configure_tree_mix_generated_columns(list(kwargs.get("generated_extra_columns") or []))
+        kwargs["extra_columns"] = extra_columns
+        kwargs["generated_extra_columns"] = generated_columns
+        return original_create_dataset(self, *args, **kwargs)
 
-    PanopticSegmentationLoader._create_dataset = _create_dataset_with_tree_mix_columns
+    PanopticSegmentationLoader._create_dataset = _create_dataset
     PanopticSegmentationLoader._tree_mix_generated_columns_instrumented = True
+
+
+def instrumented_worker_init_fn(worker_id: int) -> None:  # pragma: no cover
+    """Apply TreeMix instrumentation inside dataloader worker processes."""
+
+    instrument_tree_mix_metadata()
+    _ORIGINAL_WORKER_INIT_FN(worker_id)
+
+
+def instrument_worker_initialization() -> None:
+    """Patch dataloader worker initialization so instrumentation is applied in spawned workers."""
+
+    if getattr(variable_point_cloud_loader_module, "_tree_mix_worker_init_instrumented", False):
+        return
+
+    variable_point_cloud_loader_module.worker_init_fn = instrumented_worker_init_fn
+    variable_point_cloud_loader_module._tree_mix_worker_init_instrumented = True
 
 
 def instrument_tree_mix_metadata() -> None:
@@ -337,6 +360,7 @@ def instrument_tree_mix_metadata() -> None:
 
     instrument_tree_mixer_sources()
     instrument_loader_generated_columns()
+    instrument_worker_initialization()
 
 
 # def _tile_to_point_cloud(tile: dict[str, Any]) -> PointCloud:
