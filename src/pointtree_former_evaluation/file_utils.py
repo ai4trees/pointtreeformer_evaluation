@@ -1,4 +1,4 @@
-"""Utilities for locating inputs and outputs used by block-merging evaluation."""
+"""Utilities for locating inputs and outputs used by the ablation studies."""
 
 __all__ = [
     "tile_grid_index",
@@ -7,6 +7,7 @@ __all__ = [
     "load_tile_centers",
     "get_scene_point_cloud_path",
     "merged_output_path",
+    "safe_path_name",
     "save_merged_point_cloud",
 ]
 
@@ -113,7 +114,7 @@ def get_scene_point_cloud_path(tile_subfolder: Path, scene_point_cloud_folder: P
     )
 
 
-def _safe_path_name(value: str) -> str:
+def safe_path_name(value: str) -> str:
     """Convert an arbitrary identifier into a filesystem-safe path component."""
 
     return "".join(char if char.isalnum() or char in "-_" else "_" for char in value)

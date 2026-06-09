@@ -29,10 +29,8 @@ from pointtorch_dev.models.tile_mergers import (
     OverlapBasedTileMerger,
 )
 
-from ..metrics import create_metrics, metric_columns as evaluation_metric_columns
-from .tile_mergers import create_tile_merger
-from .utils import (
-    _safe_path_name,
+from pointtree_former_evaluation.file_utils import (
+    safe_path_name,
     get_full_resolution_tile_path,
     get_scene_point_cloud_path,
     get_tile_paths,
@@ -40,6 +38,8 @@ from .utils import (
     merged_output_path,
     save_merged_point_cloud,
 )
+from ..metrics import create_metrics, metric_columns as evaluation_metric_columns
+from .tile_mergers import create_tile_merger
 
 
 def _print_progress(message: str) -> None:
@@ -152,7 +152,9 @@ def _neighbor_presence_per_tile(
         neighbor_presence[tile_path] = {
             "left": np.any(np.logical_and(same_row, np.isclose(center_deltas[:, 0], -tile_stride, atol=tolerance))),
             "right": np.any(np.logical_and(same_row, np.isclose(center_deltas[:, 0], tile_stride, atol=tolerance))),
-            "bottom": np.any(np.logical_and(same_column, np.isclose(center_deltas[:, 1], -tile_stride, atol=tolerance))),
+            "bottom": np.any(
+                np.logical_and(same_column, np.isclose(center_deltas[:, 1], -tile_stride, atol=tolerance))
+            ),
             "top": np.any(np.logical_and(same_column, np.isclose(center_deltas[:, 1], tile_stride, atol=tolerance))),
         }
 
@@ -204,7 +206,7 @@ def crop_tile_to_width(
     crop_radius = tile_width / 2
     local_xy = np.abs(tile[["x", "y"]].to_numpy(dtype=np.float64) - tile_center.reshape(1, 2))
     crop_mask = np.logical_and(local_xy[:, 0] <= crop_radius, local_xy[:, 1] <= crop_radius)
-    return tile.loc[crop_mask]
+    return tile.loc[crop_mask].copy()
 
 
 def tile_buffer_mask(
@@ -391,6 +393,8 @@ def merge_tiles_for_scene_point_cloud(
         full_resolution_tile = read(get_full_resolution_tile_path(tile_path))
         if crop_tiles_to_width:
             tile = crop_tile_to_width(tile, tile_center=tile_centers[tile_path], tile_width=tile_width)
+            if len(tile) == 0:
+                continue
             full_resolution_tile = crop_tile_to_width(
                 full_resolution_tile,
                 tile_center=tile_centers[tile_path],
@@ -765,8 +769,8 @@ def compute_metrics_from_merged_outputs(
     if num_parallel_runs < 1:
         raise ValueError(f"'num_parallel_runs' must be at least 1: {num_parallel_runs}.")
 
-    relevant_inputs = [_safe_path_name(input_config["name"]) for input_config in input_configs]
-    relevant_configs = None if config_names is None else {_safe_path_name(config_name) for config_name in config_names}
+    relevant_inputs = [safe_path_name(input_config["name"]) for input_config in input_configs]
+    relevant_configs = None if config_names is None else {safe_path_name(config_name) for config_name in config_names}
 
     metric_jobs = []
 
