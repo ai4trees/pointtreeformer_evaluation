@@ -33,8 +33,8 @@ def resolve_instance_masks(
         point_cloud: Point cloud containing per-instance mask and probability columns.
         invalid_instance_id: Instance id used for points that remain unassigned.
         mask_write_resolution: Strategy used to resolve conflicts between overlapping masks.
-        skip_fragment_threshold: If set, skip proposals whose fraction of remaining points is smaller than this
-            threshold after resolving overlaps.
+        skip_fragment_threshold: If set, skip proposals that lose more than this fraction of their points
+            after resolving overlaps.
 
     Returns:
         Array of resolved instance ids with one entry per point.
@@ -83,6 +83,9 @@ def resolve_instance_masks(
     if mask_write_resolution == "point_probability":
         best_instance_probabilities = np.full(len(point_cloud), fill_value=-1.0, dtype=np.float64)
 
+    min_remaining_fragment_fraction = None if skip_fragment_threshold is None else 1 - skip_fragment_threshold
+
+    instance_sizes = np.zeros(len(instance_scores), dtype=np.float64)
     for instance_idx in reversed(np.argsort(instance_scores, stable=True)):
         instance_id = invalid_instance_id + 1 + instance_idx
         instance_mask = instance_masks[instance_idx]
@@ -95,22 +98,30 @@ def resolve_instance_masks(
             instance_point_probabilities = cast(np.ndarray, instance_point_probabilities)
             best_instance_probabilities = cast(np.ndarray, best_instance_probabilities)
             update_mask = instance_point_probabilities > best_instance_probabilities[instance_proposal]
-            if (
-                skip_fragment_threshold is not None
-                and update_mask.sum() < len(instance_proposal) * skip_fragment_threshold
-            ):
-                continue
+            instance_sizes[instance_idx] = len(instance_proposal)
             update_indices = instance_proposal[update_mask]
             instance_ids[update_indices] = instance_id
             best_instance_probabilities[update_indices] = cast(np.ndarray, instance_point_probabilities)[update_mask]
         else:
             update_mask = instance_ids[instance_proposal] == invalid_instance_id
             if (
-                skip_fragment_threshold is not None
-                and update_mask.sum() < len(instance_proposal) * skip_fragment_threshold
+                min_remaining_fragment_fraction is not None
+                and update_mask.sum() < len(instance_proposal) * min_remaining_fragment_fraction
             ):
                 continue
             instance_ids[instance_proposal[update_mask]] = instance_id
+
+    if mask_write_resolution == "point_probability" and skip_fragment_threshold is not None:
+        remaining_instance_sizes = np.bincount(
+            instance_ids[instance_ids != invalid_instance_id], minlength=len(instance_scores)
+        )
+
+        discard_instance_mask = remaining_instance_sizes < instance_sizes * (1 - skip_fragment_threshold)
+        discard_point_mask = np.isin(
+            instance_ids, np.arange(len(instance_scores))[discard_instance_mask] + invalid_instance_id + 1
+        )
+
+        instance_ids[discard_point_mask] = invalid_instance_id
 
     return instance_ids
 
@@ -260,8 +271,8 @@ def compute_tile_metrics(
         segmentation_metric_matching_method: Matching strategy used for instance segmentation metrics.
         count_fp_if_matched_with_fn: Whether to count false positives matched with false negatives.
         mask_write_resolution: Strategy used to resolve overlapping predicted masks.
-        skip_fragment_threshold: If set, skip proposals whose fraction of remaining points is smaller than this
-            threshold after resolving overlaps.
+        skip_fragment_threshold: If set, skip proposals that lose more than this fraction of their points
+            after resolving overlaps.
         min_instance_tile_coverage: Minimum coverage required for an instance to be included in the metrics.
 
     Returns:
@@ -365,9 +376,7 @@ def _iter_tile_inputs(
             if not file.name.startswith("tile_") or file.name.startswith("tile_full_"):
                 continue
 
-            full_resolution_tile_path = get_full_resolution_tile_path(
-                tile_folder / subfolder.name / file.name
-            )
+            full_resolution_tile_path = get_full_resolution_tile_path(tile_folder / subfolder.name / file.name)
             inputs.append((scene_point_cloud, file, full_resolution_tile_path))
 
     return inputs
@@ -468,7 +477,7 @@ def evaluate_mask_resolution(
     tile_metrics_summary.columns = [f"{column}_{stat}" for column, stat in tile_metrics_summary.columns]
     tile_metrics_summary = tile_metrics_summary.reset_index()
     thresholds = [
-        float(config_name.split("_")[-1]) if config_name.split("_")[-1] != "None" else 0.0
+        float(config_name.split("_")[-1]) if config_name.split("_")[-1] != "None" else 1.0
         for config_name in tile_metrics_summary["config"].tolist()
     ]
     tile_metrics_summary.insert(1, "threshold", thresholds)
