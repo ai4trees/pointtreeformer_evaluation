@@ -342,7 +342,7 @@ def _iter_tile_inputs(
     scene_point_cloud_folder: Path,
     tile_folder: Path,
     scene_point_cloud_suffix: str = ".h5",
-) -> list[tuple[PointCloud, Path, Path]]:
+) -> list[tuple[PointCloud, Path, Path, str]]:
     """Collect scene point clouds and corresponding tile file paths for mask-resolution evaluation.
 
     The function expects ``instance_proposals_folder`` and ``tile_folder``
@@ -357,14 +357,14 @@ def _iter_tile_inputs(
         scene_point_cloud_suffix: File suffix used for scene-level point clouds.
 
     Returns:
-        List of tuples containing the loaded scene point cloud, the downsampled tile path, and the
-        corresponding full-resolution tile path.
+        List of tuples containing the loaded scene point cloud, the downsampled tile path, the
+        corresponding full-resolution tile path, and the path of the instance proposal folder.
     """
 
     reader = PointCloudReader()
     supported_file_formats = set(reader.supported_file_formats())
 
-    inputs: list[tuple[PointCloud, Path, Path]] = []
+    inputs: list[tuple[PointCloud, Path, Path, str]] = []
     for subfolder in sorted(instance_proposals_folder.iterdir()):
         if not subfolder.is_dir():
             continue
@@ -377,15 +377,15 @@ def _iter_tile_inputs(
                 continue
 
             full_resolution_tile_path = get_full_resolution_tile_path(tile_folder / subfolder.name / file.name)
-            inputs.append((scene_point_cloud, file, full_resolution_tile_path))
+            inputs.append((scene_point_cloud, file, full_resolution_tile_path, str(instance_proposals_folder)))
 
     return inputs
 
 
 def evaluate_mask_resolution(
-    instance_proposals_folder: Path,
+    instance_proposals_folders: list[Path],
     scene_point_cloud_folder: Path,
-    tile_folder: Path,
+    tile_folders: list[Path],
     settings: list[dict[str, Any]],
     *,
     target_column: str = "instance_segmentation_target",
@@ -402,9 +402,10 @@ def evaluate_mask_resolution(
     """Evaluate multiple mask-resolution settings across a collection of tiles.
 
     Args:
-        instance_proposals_folder: Root folder containing per-scene subfolders with downsampled tile predictions.
+        instance_proposals_folder: List of root folders, containing per-scene subfolders with
+            downsampled tile predictions.
         scene_point_cloud_folder: Folder containing scene-level point clouds.
-        tile_folder: Root folder containing per-scene subfolders with full-resolution tiles.
+        tile_folder: List of root folders, containing per-scene subfolders with full-resolution tiles.
         settings: Mask-resolution configurations passed through to :func:`compute_tile_metrics`. Each
             setting is expected to include ``mask_write_resolution`` and ``skip_fragment_threshold``.
         target_column: Column containing tile-level target instance ids.
@@ -423,18 +424,27 @@ def evaluate_mask_resolution(
 
     Returns:
         Tuple containing the per-tile metric DataFrame and the aggregated metric summary by
-        configuration.
+        configuration, where summary statistics are computed across folders.
     """
     rows: list[dict[str, float | int | str]] = []
-    tile_inputs = _iter_tile_inputs(
-        instance_proposals_folder,
-        scene_point_cloud_folder,
-        tile_folder,
-        scene_point_cloud_suffix=scene_point_cloud_suffix,
-    )
+    if len(instance_proposals_folders) != len(tile_folders):
+        raise ValueError(
+            "instance_proposals_folder and tile_folder must contain the same number of folders."
+        )
+
+    tile_inputs: list[tuple[PointCloud, Path, Path, str]] = []
+    for proposals_folder, full_resolution_tile_folder in zip(instance_proposals_folders, tile_folders):
+        tile_inputs.extend(
+            _iter_tile_inputs(
+                proposals_folder,
+                scene_point_cloud_folder,
+                full_resolution_tile_folder,
+                scene_point_cloud_suffix=scene_point_cloud_suffix,
+            )
+        )
 
     for setting in settings:
-        for scene_point_cloud, tile_path, full_resolution_tile_path in tile_inputs:
+        for scene_point_cloud, tile_path, full_resolution_tile_path, folder_label in tile_inputs:
             print(tile_path)
             tile_point_cloud = read(tile_path)
             full_resolution_tile_point_cloud = read(full_resolution_tile_path)
@@ -456,6 +466,7 @@ def evaluate_mask_resolution(
             )
 
             row: dict[str, float | int | str] = {
+                "folder": folder_label,
                 "scene": tile_path.parent.stem,
                 "tile": tile_path.stem,
                 "config": f"{setting['mask_write_resolution']}_{setting['skip_fragment_threshold']}",
@@ -465,7 +476,7 @@ def evaluate_mask_resolution(
             rows.append(row)
 
     tile_metrics_df = pd.DataFrame(rows)
-    tile_metrics_df = tile_metrics_df.sort_values(["config", "scene", "tile"]).reset_index(drop=True)
+    tile_metrics_df = tile_metrics_df.sort_values(["config", "folder", "scene", "tile"]).reset_index(drop=True)
 
     base_metric_columns = list(metric_columns())
     tile_metric_columns = [
@@ -473,7 +484,8 @@ def evaluate_mask_resolution(
         for column in tile_metrics_df.columns
         if any(column == metric_name or column.endswith(f"_{metric_name}") for metric_name in base_metric_columns)
     ]
-    tile_metrics_summary = tile_metrics_df.groupby("config")[tile_metric_columns].agg(["mean", "std"])
+    folder_metrics_df = tile_metrics_df.groupby(["config", "folder"], as_index=False)[tile_metric_columns].mean()
+    tile_metrics_summary = folder_metrics_df.groupby("config")[tile_metric_columns].agg(["mean", "std"])
     tile_metrics_summary.columns = [f"{column}_{stat}" for column, stat in tile_metrics_summary.columns]
     tile_metrics_summary = tile_metrics_summary.reset_index()
     thresholds = [

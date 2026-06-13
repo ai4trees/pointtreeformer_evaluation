@@ -144,8 +144,8 @@ def merged_output_path(
 
     return (
         merged_output_folder
-        / _safe_path_name(tile_input_name)
-        / _safe_path_name(config_name)
+        / safe_path_name(tile_input_name)
+        / safe_path_name(config_name)
         / f"{point_cloud_id}.{merged_output_format}"
     )
 
