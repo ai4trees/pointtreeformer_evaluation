@@ -428,9 +428,7 @@ def evaluate_mask_resolution(
     """
     rows: list[dict[str, float | int | str]] = []
     if len(instance_proposals_folders) != len(tile_folders):
-        raise ValueError(
-            "instance_proposals_folder and tile_folder must contain the same number of folders."
-        )
+        raise ValueError("instance_proposals_folder and tile_folder must contain the same number of folders.")
 
     tile_inputs: list[tuple[PointCloud, Path, Path, str]] = []
     for proposals_folder, full_resolution_tile_folder in zip(instance_proposals_folders, tile_folders):
