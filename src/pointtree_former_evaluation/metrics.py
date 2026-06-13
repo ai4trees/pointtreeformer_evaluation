@@ -1,6 +1,12 @@
 """Metric helpers for block-merging instance-segmentation evaluation."""
 
-__all__ = ["create_metrics", "downsample_metric_inputs", "metric_columns"]
+__all__ = [
+    "create_metrics",
+    "downsample_metric_inputs",
+    "filter_target_instances",
+    "metric_columns",
+    "select_target_instance_ids_by_size",
+]
 
 
 from typing import Optional
@@ -50,6 +56,67 @@ def downsample_metric_inputs(
         point_aggregation="nearest_neighbor",
     )
     return tuple(array[downsampling_indices] for array in arrays)
+
+
+def select_target_instance_ids_by_size(
+    xyz: np.ndarray,
+    target: np.ndarray,
+    *,
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int] = None,
+    min_tree_height: Optional[float] = None,
+    min_tree_width: Optional[float] = None,
+) -> np.ndarray:
+    """Select target instance IDs whose height and width satisfy the requested minimum thresholds."""
+
+    if min_tree_height is not None and min_tree_height < 0:
+        raise ValueError("'min_tree_height' must be non-negative or None.")
+    if min_tree_width is not None and min_tree_width < 0:
+        raise ValueError("'min_tree_width' must be non-negative or None.")
+
+    valid_mask = target != invalid_instance_id
+    if unlabeled_instance_id is not None:
+        valid_mask = np.logical_and(valid_mask, target != unlabeled_instance_id)
+
+    if min_tree_height is None and min_tree_width is None:
+        return np.unique(target[valid_mask])
+
+    selected_instance_ids: list[int] = []
+    for instance_id in np.unique(target[valid_mask]):
+        instance_xyz = xyz[target == instance_id]
+
+        height = float(instance_xyz[:, 2].max() - instance_xyz[:, 2].min())
+        xy = instance_xyz[:, :2]
+        width = float((xy.max(axis=0) - xy.min(axis=0)).max())
+
+        if min_tree_height is not None and height < min_tree_height:
+            continue
+        if min_tree_width is not None and width < min_tree_width:
+            continue
+
+        selected_instance_ids.append(int(instance_id))
+
+    return np.asarray(selected_instance_ids, dtype=np.int64)
+
+
+def filter_target_instances(
+    target: np.ndarray,
+    selected_instance_ids: np.ndarray,
+    *,
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int] = None,
+) -> np.ndarray:
+    """Set all valid target instances outside ``selected_instance_ids`` to ``invalid_instance_id``."""
+
+    filtered_target = target.copy()
+    valid_mask = filtered_target != invalid_instance_id
+    if unlabeled_instance_id is not None:
+        valid_mask = np.logical_and(valid_mask, filtered_target != unlabeled_instance_id)
+
+    keep_mask = np.isin(filtered_target, selected_instance_ids)
+    filtered_target[np.logical_and(valid_mask, ~keep_mask)] = invalid_instance_id
+
+    return filtered_target
 
 
 def create_metrics(

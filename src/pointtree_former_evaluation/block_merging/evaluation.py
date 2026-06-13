@@ -41,7 +41,9 @@ from pointtree_former_evaluation.file_utils import (
 from ..metrics import (
     create_metrics,
     downsample_metric_inputs,
+    filter_target_instances,
     metric_columns as evaluation_metric_columns,
+    select_target_instance_ids_by_size,
 )
 from .tile_mergers import create_tile_merger
 
@@ -52,14 +54,30 @@ def _print_progress(message: str) -> None:
     print(f"[block-merging] {message}", flush=True)
 
 
-def _metrics_cache_name(stem: str, metrics_voxel_size: Optional[float]) -> str:
+def _metrics_cache_name(
+    stem: str,
+    metrics_voxel_size: Optional[float],
+    min_tree_height: Optional[float],
+    min_tree_width: Optional[float],
+) -> str:
     """Build a metrics cache filename stem that is unique for the voxel-size setting."""
 
+    suffixes: list[str] = []
     if metrics_voxel_size is None:
-        return stem
+        pass
+    else:
+        voxel_size_str = str(int(metrics_voxel_size * 100))
+        suffixes.append(f"voxel_size_{voxel_size_str}_cm")
+    if min_tree_height is not None:
+        min_tree_height_str = str(int(min_tree_height * 100))
+        suffixes.append(f"min_tree_height_{min_tree_height_str}_cm")
+    if min_tree_width is not None:
+        min_tree_width_str = str(int(min_tree_width * 100))
+        suffixes.append(f"min_tree_width_{min_tree_width_str}_cm")
 
-    voxel_size_str = str(int(metrics_voxel_size * 100))
-    return f"{stem}_voxel_size_{voxel_size_str}_cm"
+    if not suffixes:
+        return stem
+    return f"{stem}_{'_'.join(suffixes)}"
 
 
 def _unique_tile_input_names(paths: list[Path]) -> list[str]:
@@ -608,6 +626,8 @@ def _compute_prediction_group_metrics(
     detection_metric_matching_method: str,
     segmentation_metric_matching_method: str,
     metrics_voxel_size: Optional[float] = None,
+    min_tree_height: Optional[float] = None,
+    min_tree_width: Optional[float] = None,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
 ) -> dict[str, Any]:
@@ -640,6 +660,16 @@ def _compute_prediction_group_metrics(
         segmentation_metric_matching_method=segmentation_metric_matching_method,
         prefix="overlap_only_",
     )
+    compute_large_tree_only_metrics = min_tree_height is not None or min_tree_width is not None
+    large_tree_only_total_metrics = None
+    if compute_large_tree_only_metrics:
+        large_tree_only_total_metrics = create_metrics(
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=unlabeled_instance_id,
+            detection_metric_matching_method=detection_metric_matching_method,
+            segmentation_metric_matching_method=segmentation_metric_matching_method,
+            prefix="large_trees_only_",
+        )
 
     per_file_metrics: list[dict[str, Any]] = []
 
@@ -653,12 +683,26 @@ def _compute_prediction_group_metrics(
             scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
             scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
         )
+        large_tree_instance_ids = select_target_instance_ids_by_size(
+            xyz,
+            target,
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=unlabeled_instance_id,
+            min_tree_height=min_tree_height,
+            min_tree_width=min_tree_width,
+        )
         prediction, target, is_in_overlap = downsample_metric_inputs(
             xyz,
             prediction,
             target,
             is_in_overlap,
             metrics_voxel_size=metrics_voxel_size,
+        )
+        large_tree_only_target = filter_target_instances(
+            target,
+            large_tree_instance_ids,
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=unlabeled_instance_id,
         )
 
         file_metric_collection = create_metrics(
@@ -673,6 +717,29 @@ def _compute_prediction_group_metrics(
             for metric_name, metric_value in file_metric_collection.compute().items()
         }
         total_metrics.update(torch.from_numpy(prediction), torch.from_numpy(target), reduce=True)
+        large_tree_only_file_metrics: dict[str, float] = {}
+        if large_tree_only_total_metrics is not None:
+            large_tree_only_file_metric_collection = create_metrics(
+                invalid_instance_id=invalid_instance_id,
+                unlabeled_instance_id=unlabeled_instance_id,
+                detection_metric_matching_method=detection_metric_matching_method,
+                segmentation_metric_matching_method=segmentation_metric_matching_method,
+                prefix="large_tree_only_",
+            )
+            large_tree_only_file_metric_collection.update(
+                torch.from_numpy(prediction),
+                torch.from_numpy(large_tree_only_target),
+                reduce=True,
+            )
+            large_tree_only_file_metrics = {
+                metric_name: float(metric_value.item())
+                for metric_name, metric_value in large_tree_only_file_metric_collection.compute().items()
+            }
+            large_tree_only_total_metrics.update(
+                torch.from_numpy(prediction),
+                torch.from_numpy(large_tree_only_target),
+                reduce=True,
+            )
 
         overlap_prediction, overlap_target, overlap_unlabeled_instance_id = _get_instances_in_overlap(
             prediction,
@@ -705,6 +772,7 @@ def _compute_prediction_group_metrics(
             "point_cloud": point_cloud_id,
         }
         per_file_metric_row.update(file_metrics)
+        per_file_metric_row.update(large_tree_only_file_metrics)
         per_file_metric_row.update(overlap_file_metrics)
         per_file_metrics.append(per_file_metric_row)
 
@@ -721,6 +789,13 @@ def _compute_prediction_group_metrics(
             for metric_name, metric_value in overlap_total_metrics.compute().items()
         }
     )
+    if large_tree_only_total_metrics is not None:
+        total_metric_row.update(
+            {
+                metric_name: float(metric_value.item())
+                for metric_name, metric_value in large_tree_only_total_metrics.compute().items()
+            }
+        )
 
     per_file_metrics_df = pd.DataFrame(per_file_metrics)
     total_metrics_df = pd.DataFrame([total_metric_row])
@@ -776,6 +851,8 @@ def compute_metrics_from_merged_outputs(
     detection_metric_matching_method: str = "panoptic_segmentation",
     segmentation_metric_matching_method: str = "for_ai_net_coverage",
     metrics_voxel_size: Optional[float] = None,
+    min_tree_height: Optional[float] = None,
+    min_tree_width: Optional[float] = None,
     num_parallel_runs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
@@ -800,6 +877,8 @@ def compute_metrics_from_merged_outputs(
         detection_metric_matching_method: Matching strategy for the detection metrics.
         segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
         metrics_voxel_size: Optional voxel size used to downsample predictions and targets before metric computation.
+        min_tree_height: Optional minimum tree height used for additional target-filtered metrics.
+        min_tree_width: Optional minimum tree width used for additional target-filtered metrics.
         num_parallel_runs: Number of worker processes or threads used while recomputing per-file metrics.
 
     Returns:
@@ -834,20 +913,22 @@ def compute_metrics_from_merged_outputs(
                         "config_name": group_output_dir.name,
                         "prediction_paths": prediction_paths,
                         "per_file_cache_path": group_output_dir
-                        / f"{_metrics_cache_name('metrics_per_file', metrics_voxel_size)}.csv",
+                        / f"{_metrics_cache_name('metrics_per_file', metrics_voxel_size, min_tree_height, min_tree_width)}.csv",
                         "total_cache_path": group_output_dir
-                        / f"{_metrics_cache_name('metrics_total', metrics_voxel_size)}.csv",
+                        / f"{_metrics_cache_name('metrics_total', metrics_voxel_size, min_tree_height, min_tree_width)}.csv",
                         "scene_point_cloud_folder": scene_point_cloud_folder,
                         "target_file_suffix": target_file_suffix,
                         "scene_point_cloud_instance_target_column": scene_point_cloud_instance_target_column,
                         "prediction_column": prediction_column,
                         "invalid_instance_id": invalid_instance_id,
                         "unlabeled_instance_id": unlabeled_instance_id,
-                        "metrics_voxel_size": metrics_voxel_size,
-                        "scene_point_cloud_invalid_instance_id": scene_point_cloud_invalid_instance_id,
-                        "scene_point_cloud_unlabeled_instance_id": scene_point_cloud_unlabeled_instance_id,
                         "detection_metric_matching_method": detection_metric_matching_method,
                         "segmentation_metric_matching_method": segmentation_metric_matching_method,
+                        "metrics_voxel_size": metrics_voxel_size,
+                        "min_tree_height": min_tree_height,
+                        "min_tree_width": min_tree_width,
+                        "scene_point_cloud_invalid_instance_id": scene_point_cloud_invalid_instance_id,
+                        "scene_point_cloud_unlabeled_instance_id": scene_point_cloud_unlabeled_instance_id,
                     }
                 )
 
@@ -874,6 +955,8 @@ def compute_metrics_from_merged_outputs(
         "detection_metric_matching_method",
         "segmentation_metric_matching_method",
         "metrics_voxel_size",
+        "min_tree_height",
+        "min_tree_width",
         "scene_point_cloud_invalid_instance_id",
         "scene_point_cloud_unlabeled_instance_id",
     )
@@ -899,7 +982,12 @@ def compute_metrics_from_merged_outputs(
         group_columns=["config_name"],
         metric_columns=[
             column
-            for column in [*evaluation_metric_columns(), *_overlap_only_metric_columns()]
+            for column in [
+                *evaluation_metric_columns(),
+                *_overlap_only_metric_columns(),
+                *(f"large_tree_only_{metric_name}" for metric_name in evaluation_metric_columns()),
+                *(f"overlap_only_large_tree_only_{metric_name}" for metric_name in evaluation_metric_columns()),
+            ]
             if column in per_input_metrics.columns
         ],
         statistic_suffixes={"mean": "avg", "std": "std"},
@@ -935,6 +1023,8 @@ def evaluate_tile_merging_sweep(
     detection_metric_matching_method: str = "panoptic_segmentation",
     segmentation_metric_matching_method: str = "for_ai_net_coverage",
     metrics_voxel_size: Optional[float] = None,
+    min_tree_height: Optional[float] = None,
+    min_tree_width: Optional[float] = None,
     recompute_metrics_only: bool = False,
     num_parallel_runs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -971,6 +1061,8 @@ def evaluate_tile_merging_sweep(
         detection_metric_matching_method: Matching strategy for the detection metrics.
         segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
         metrics_voxel_size: Optional voxel size used to downsample predictions and targets before metric computation.
+        min_tree_height: Optional minimum tree height used for additional target-filtered metrics.
+        min_tree_width: Optional minimum tree width used for additional target-filtered metrics.
         recompute_metrics_only: If :code:`True`, skip tile merging and recompute metrics from existing merged outputs.
         num_parallel_runs: Number of workers used for tile merging and metric recomputation.
 
@@ -1099,6 +1191,8 @@ def evaluate_tile_merging_sweep(
         detection_metric_matching_method=detection_metric_matching_method,
         segmentation_metric_matching_method=segmentation_metric_matching_method,
         metrics_voxel_size=metrics_voxel_size,
+        min_tree_height=min_tree_height,
+        min_tree_width=min_tree_width,
         num_parallel_runs=1,  #  num_parallel_runs,
     )
 
