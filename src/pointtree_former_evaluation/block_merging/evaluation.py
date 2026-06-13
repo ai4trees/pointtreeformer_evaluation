@@ -14,20 +14,20 @@ import multiprocessing as mp
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Lock
-from typing import Any, Iterable, Optional, Union
+from typing import Any, Iterable, Literal, Optional, Union
 
 import numpy as np
 import pandas as pd
 from pointtorch import PointCloud, read
 from pointtorch.operations.numpy import make_labels_consecutive
 from pointtorch.operations.torch import knn_search
-import torch
-
 from pointtorch_dev.models.tile_mergers import (
     DefaultTileMerger,
     ForAiNetOverlapBasedTileMerger,
     OverlapBasedTileMerger,
 )
+from scipy.spatial import KDTree
+import torch
 
 from pointtree_former_evaluation.file_utils import (
     safe_path_name,
@@ -258,46 +258,67 @@ def upsample_instance_predictions(
     downsampled_instance_ids: np.ndarray,
     has_prediction: np.ndarray,
     invalid_instance_id: int,
+    method: Literal["voxel_index", "knn"] = "knn",
 ) -> np.ndarray:
     """Upsample downsampled instance predictions to the full-resolution scene point cloud."""
 
-    voxel_index = scene_point_cloud["voxel_index"].to_numpy(dtype=np.int64)
     is_in_downsampled = scene_point_cloud["is_in_downsampled"].to_numpy(dtype=bool)
     representative_indices = np.flatnonzero(is_in_downsampled)
-    representative_voxel_indices = voxel_index[representative_indices]
+    xyz = scene_point_cloud.xyz()
 
-    if len(downsampled_instance_ids) != len(representative_indices):
-        raise ValueError("The number of downsampled predictions does not match the scene point cloud representatives.")
+    if method == "voxel_index":
+        voxel_index = scene_point_cloud["voxel_index"].to_numpy(dtype=np.int64)
+        representative_voxel_indices = voxel_index[representative_indices]
 
-    num_voxels = int(voxel_index.max()) + 1 if len(voxel_index) > 0 else 0
-    representative_index_per_voxel = np.full(num_voxels, fill_value=-1, dtype=np.int64)
-    representative_index_per_voxel[representative_voxel_indices[has_prediction]] = np.flatnonzero(has_prediction)
+        if len(downsampled_instance_ids) != len(representative_indices):
+            raise ValueError(
+                "The number of downsampled predictions does not match the scene point cloud representatives."
+            )
 
-    filled_instance_ids = downsampled_instance_ids.copy()
-    predicted_positions = np.flatnonzero(has_prediction)
-    missing_positions = np.flatnonzero(~has_prediction)
+        num_voxels = int(voxel_index.max()) + 1 if len(voxel_index) > 0 else 0
+        representative_index_per_voxel = np.full(num_voxels, fill_value=-1, dtype=np.int64)
+        representative_index_per_voxel[representative_voxel_indices[has_prediction]] = np.flatnonzero(has_prediction)
 
-    assert len(predicted_positions) > 0
+        filled_instance_ids = downsampled_instance_ids.copy()
+        predicted_positions = np.flatnonzero(has_prediction)
+        missing_positions = np.flatnonzero(~has_prediction)
 
-    if len(missing_positions) > 0:
-        xyz = scene_point_cloud.xyz()
-        neighbor_indices, _ = knn_search(
-            torch.from_numpy(xyz[representative_indices[predicted_positions]]).to(torch.float32),
-            torch.from_numpy(xyz[representative_indices[missing_positions]]).to(torch.float32),
-            torch.zeros(len(predicted_positions), dtype=torch.long),
-            torch.zeros(len(missing_positions), dtype=torch.long),
-            torch.tensor([len(predicted_positions)], dtype=torch.long),
-            torch.tensor([len(missing_positions)], dtype=torch.long),
-            k=1,
-        )
-        representative_index_per_voxel[representative_voxel_indices[missing_positions]] = predicted_positions[
-            neighbor_indices.flatten().cpu().numpy()
-        ]
+        assert len(predicted_positions) > 0
 
-    if np.any(representative_index_per_voxel == -1):
-        raise RuntimeError("Failed to determine representative labels for all voxels.")
+        if len(missing_positions) > 0:
+            neighbor_indices, _ = knn_search(
+                torch.from_numpy(xyz[representative_indices[predicted_positions]]).to(torch.float32),
+                torch.from_numpy(xyz[representative_indices[missing_positions]]).to(torch.float32),
+                torch.zeros(len(predicted_positions), dtype=torch.long),
+                torch.zeros(len(missing_positions), dtype=torch.long),
+                torch.tensor([len(predicted_positions)], dtype=torch.long),
+                torch.tensor([len(missing_positions)], dtype=torch.long),
+                k=1,
+            )
+            representative_index_per_voxel[representative_voxel_indices[missing_positions]] = predicted_positions[
+                neighbor_indices.flatten().cpu().numpy()
+            ]
 
-    return filled_instance_ids[representative_index_per_voxel[voxel_index]]
+        if np.any(representative_index_per_voxel == -1):
+            raise RuntimeError("Failed to determine representative labels for all voxels.")
+
+        return filled_instance_ids[representative_index_per_voxel[voxel_index]]
+
+    predicted_indices = representative_indices[has_prediction]
+    non_predicted_mask = np.ones(len(scene_point_cloud), dtype=bool)
+    non_predicted_mask[predicted_indices] = False
+    non_predicted_indices = np.flatnonzero(non_predicted_mask)
+
+    kd_tree = KDTree(xyz[predicted_indices])
+
+    _, neighbor_indices = kd_tree.query(xyz[non_predicted_indices], k=1)
+
+    full_instance_ids = np.full(len(scene_point_cloud), fill_value=invalid_instance_id, dtype=np.int64)
+
+    full_instance_ids[predicted_indices] = downsampled_instance_ids[has_prediction]
+    full_instance_ids[non_predicted_indices] = downsampled_instance_ids[has_prediction][neighbor_indices]
+
+    return full_instance_ids
 
 
 def merge_tiles_for_scene_point_cloud(
