@@ -871,9 +871,9 @@ def compute_metrics_from_merged_outputs(
         "prediction_column",
         "invalid_instance_id",
         "unlabeled_instance_id",
-        "metrics_voxel_size",
         "detection_metric_matching_method",
         "segmentation_metric_matching_method",
+        "metrics_voxel_size",
         "scene_point_cloud_invalid_instance_id",
         "scene_point_cloud_unlabeled_instance_id",
     )
