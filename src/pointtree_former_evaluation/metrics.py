@@ -1,9 +1,12 @@
 """Metric helpers for block-merging instance-segmentation evaluation."""
 
-__all__ = ["create_metrics", "metric_columns"]
+__all__ = ["create_metrics", "downsample_metric_inputs", "metric_columns"]
 
 
 from typing import Optional
+
+import numpy as np
+from pointtorch.operations.numpy import voxel_downsampling
 
 from pointtorch_dev.metrics.instance_segmentation import (
     InstanceDetectionF1Score,
@@ -27,6 +30,26 @@ def metric_columns() -> tuple[str, ...]:
         "instance_segmentation_m_precision",
         "instance_segmentation_m_recall",
     )
+
+
+def downsample_metric_inputs(
+    xyz: np.ndarray,
+    *arrays: np.ndarray,
+    metrics_voxel_size: Optional[float],
+) -> tuple[np.ndarray, ...]:
+    """Downsample metric inputs."""
+
+    if metrics_voxel_size is None:
+        return arrays
+    if metrics_voxel_size <= 0:
+        raise ValueError("'metrics_voxel_size' must be larger than 0.")
+
+    _, downsampling_indices, _ = voxel_downsampling(
+        xyz,
+        metrics_voxel_size,
+        point_aggregation="nearest_neighbor",
+    )
+    return tuple(array[downsampling_indices] for array in arrays)
 
 
 def create_metrics(

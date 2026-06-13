@@ -38,7 +38,11 @@ from pointtree_former_evaluation.file_utils import (
     merged_output_path,
     save_merged_point_cloud,
 )
-from ..metrics import create_metrics, metric_columns as evaluation_metric_columns
+from ..metrics import (
+    create_metrics,
+    downsample_metric_inputs,
+    metric_columns as evaluation_metric_columns,
+)
 from .tile_mergers import create_tile_merger
 
 
@@ -46,6 +50,16 @@ def _print_progress(message: str) -> None:
     """Print a short progress message for long-running sweep steps."""
 
     print(f"[block-merging] {message}", flush=True)
+
+
+def _metrics_cache_name(stem: str, metrics_voxel_size: Optional[float]) -> str:
+    """Build a metrics cache filename stem that is unique for the voxel-size setting."""
+
+    if metrics_voxel_size is None:
+        return stem
+
+    voxel_size_str = str(int(metrics_voxel_size * 100))
+    return f"{stem}_voxel_size_{voxel_size_str}_cm"
 
 
 def _unique_tile_input_names(paths: list[Path]) -> list[str]:
@@ -549,7 +563,7 @@ def _load_target_and_prediction(
     scene_point_cloud_instance_target_column: str,
     scene_point_cloud_invalid_instance_id: int,
     scene_point_cloud_unlabeled_instance_id: Optional[int],
-) -> tuple[str, np.ndarray, np.ndarray, Optional[np.ndarray]]:
+) -> tuple[str, np.ndarray, np.ndarray, Optional[np.ndarray], np.ndarray]:
     """Load one merged prediction together with the corresponding target."""
 
     prediction_path = Path(prediction_path)
@@ -576,7 +590,7 @@ def _load_target_and_prediction(
             f"Target and prediction length differ for {point_cloud_id}: {len(target)} != {len(prediction)}"
         )
 
-    return point_cloud_id, target, prediction, is_in_overlap
+    return point_cloud_id, target, prediction, is_in_overlap, target_point_cloud.xyz()
 
 
 def _compute_prediction_group_metrics(
@@ -593,6 +607,7 @@ def _compute_prediction_group_metrics(
     unlabeled_instance_id: Optional[int],
     detection_metric_matching_method: str,
     segmentation_metric_matching_method: str,
+    metrics_voxel_size: Optional[float] = None,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
 ) -> dict[str, Any]:
@@ -629,7 +644,7 @@ def _compute_prediction_group_metrics(
     per_file_metrics: list[dict[str, Any]] = []
 
     for prediction_path in prediction_paths:
-        point_cloud_id, target, prediction, is_in_overlap = _load_target_and_prediction(
+        point_cloud_id, target, prediction, is_in_overlap, xyz = _load_target_and_prediction(
             prediction_path=prediction_path,
             scene_point_cloud_folder=scene_point_cloud_folder,
             target_file_suffix=target_file_suffix,
@@ -637,6 +652,13 @@ def _compute_prediction_group_metrics(
             prediction_column=prediction_column,
             scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
             scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+        )
+        prediction, target, is_in_overlap = downsample_metric_inputs(
+            xyz,
+            prediction,
+            target,
+            is_in_overlap,
+            metrics_voxel_size=metrics_voxel_size,
         )
 
         file_metric_collection = create_metrics(
@@ -753,6 +775,7 @@ def compute_metrics_from_merged_outputs(
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
     detection_metric_matching_method: str = "panoptic_segmentation",
     segmentation_metric_matching_method: str = "for_ai_net_coverage",
+    metrics_voxel_size: Optional[float] = None,
     num_parallel_runs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
@@ -776,6 +799,7 @@ def compute_metrics_from_merged_outputs(
             clouds that should be preserved during label normalization.
         detection_metric_matching_method: Matching strategy for the detection metrics.
         segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
+        metrics_voxel_size: Optional voxel size used to downsample predictions and targets before metric computation.
         num_parallel_runs: Number of worker processes or threads used while recomputing per-file metrics.
 
     Returns:
@@ -809,14 +833,17 @@ def compute_metrics_from_merged_outputs(
                         "tile_input_name": tile_input_dir.name,
                         "config_name": group_output_dir.name,
                         "prediction_paths": prediction_paths,
-                        "per_file_cache_path": group_output_dir / "metrics_per_file.csv",
-                        "total_cache_path": group_output_dir / "metrics_total.csv",
+                        "per_file_cache_path": group_output_dir
+                        / f"{_metrics_cache_name('metrics_per_file', metrics_voxel_size)}.csv",
+                        "total_cache_path": group_output_dir
+                        / f"{_metrics_cache_name('metrics_total', metrics_voxel_size)}.csv",
                         "scene_point_cloud_folder": scene_point_cloud_folder,
                         "target_file_suffix": target_file_suffix,
                         "scene_point_cloud_instance_target_column": scene_point_cloud_instance_target_column,
                         "prediction_column": prediction_column,
                         "invalid_instance_id": invalid_instance_id,
                         "unlabeled_instance_id": unlabeled_instance_id,
+                        "metrics_voxel_size": metrics_voxel_size,
                         "scene_point_cloud_invalid_instance_id": scene_point_cloud_invalid_instance_id,
                         "scene_point_cloud_unlabeled_instance_id": scene_point_cloud_unlabeled_instance_id,
                         "detection_metric_matching_method": detection_metric_matching_method,
@@ -844,6 +871,7 @@ def compute_metrics_from_merged_outputs(
         "prediction_column",
         "invalid_instance_id",
         "unlabeled_instance_id",
+        "metrics_voxel_size",
         "detection_metric_matching_method",
         "segmentation_metric_matching_method",
         "scene_point_cloud_invalid_instance_id",
@@ -906,6 +934,7 @@ def evaluate_tile_merging_sweep(
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
     detection_metric_matching_method: str = "panoptic_segmentation",
     segmentation_metric_matching_method: str = "for_ai_net_coverage",
+    metrics_voxel_size: Optional[float] = None,
     recompute_metrics_only: bool = False,
     num_parallel_runs: int = 1,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -941,6 +970,7 @@ def evaluate_tile_merging_sweep(
             clouds that should be preserved during label normalization.
         detection_metric_matching_method: Matching strategy for the detection metrics.
         segmentation_metric_matching_method: Matching strategy for the segmentation metrics.
+        metrics_voxel_size: Optional voxel size used to downsample predictions and targets before metric computation.
         recompute_metrics_only: If :code:`True`, skip tile merging and recompute metrics from existing merged outputs.
         num_parallel_runs: Number of workers used for tile merging and metric recomputation.
 
@@ -1068,6 +1098,7 @@ def evaluate_tile_merging_sweep(
         scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
         detection_metric_matching_method=detection_metric_matching_method,
         segmentation_metric_matching_method=segmentation_metric_matching_method,
+        metrics_voxel_size=metrics_voxel_size,
         num_parallel_runs=1,  #  num_parallel_runs,
     )
 

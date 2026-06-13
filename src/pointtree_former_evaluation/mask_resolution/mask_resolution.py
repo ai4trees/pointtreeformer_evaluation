@@ -10,7 +10,7 @@ from pointtorch.io import PointCloudReader
 import torch
 
 from pointtree_former_evaluation.file_utils import get_full_resolution_tile_path
-from pointtree_former_evaluation.metrics import create_metrics, metric_columns
+from pointtree_former_evaluation.metrics import create_metrics, downsample_metric_inputs, metric_columns
 
 
 def resolve_instance_masks(
@@ -127,6 +127,7 @@ def resolve_instance_masks(
 
 
 def _compute_metrics_for_tile(
+    xyz: np.ndarray,
     instance_segmentation_prediction: np.ndarray,
     instance_segmentation_target: np.ndarray,
     *,
@@ -135,10 +136,12 @@ def _compute_metrics_for_tile(
     detection_metric_matching_method: str,
     segmentation_metric_matching_method: str,
     count_fp_if_matched_with_fn: bool,
+    metrics_voxel_size: float | None,
 ) -> dict[str, float]:
     """Compute instance segmentation metrics for a single tile.
 
     Args:
+        xyz: Point coordinates corresponding to the metric inputs.
         instance_segmentation_prediction: Predicted instance ID for each tile point.
         instance_segmentation_target: Ground-truth instance ID for each tile point.
         invalid_instance_id: Instance ID used to mark invalid target points.
@@ -147,13 +150,17 @@ def _compute_metrics_for_tile(
         segmentation_metric_matching_method: Matching strategy used for instance segmentation metrics.
         count_fp_if_matched_with_fn: Whether to count false positives that are matched with false
             negatives.
+        metrics_voxel_size: Optional voxel size used to downsample points before metric computation.
 
     Returns:
         Mapping from metric name to scalar metric value.
     """
-    valid_target_mask = instance_segmentation_target != invalid_instance_id
-    if unlabeled_instance_id is not None:
-        valid_target_mask = np.logical_and(valid_target_mask, instance_segmentation_target != unlabeled_instance_id)
+    instance_segmentation_prediction, instance_segmentation_target = downsample_metric_inputs(
+        xyz,
+        instance_segmentation_prediction,
+        instance_segmentation_target,
+        metrics_voxel_size=metrics_voxel_size,
+    )
 
     metric_collection = create_metrics(
         invalid_instance_id=invalid_instance_id,
@@ -247,6 +254,7 @@ def compute_tile_metrics(
     mask_write_resolution: Literal["point_probability", "prefer_higher_score"] = "prefer_higher_score",
     skip_fragment_threshold: float | None = None,
     min_instance_tile_coverage: float | None = None,
+    metrics_voxel_size: float | None = None,
 ) -> tuple[dict[str, float], dict[str, float | int]]:
     """Resolve tile instance masks and compute evaluation metrics for one tile.
 
@@ -274,6 +282,7 @@ def compute_tile_metrics(
         skip_fragment_threshold: If set, skip proposals that lose more than this fraction of their points
             after resolving overlaps.
         min_instance_tile_coverage: Minimum coverage required for an instance to be included in the metrics.
+        metrics_voxel_size: Optional voxel size used to downsample points before metric computation.
 
     Returns:
         Tuple containing the computed metrics and additional per-tile summary information.
@@ -287,8 +296,10 @@ def compute_tile_metrics(
     )
     instance_segmentation_target = tile_point_cloud[target_column].to_numpy(dtype=np.int64)
     scene_instance_segmentation_target = scene_point_cloud[scene_target_column].to_numpy(dtype=np.int64)
+    tile_xyz = tile_point_cloud.xyz()
 
     metrics = _compute_metrics_for_tile(
+        tile_xyz,
         instance_segmentation_prediction,
         instance_segmentation_target,
         invalid_instance_id=invalid_instance_id,
@@ -296,6 +307,7 @@ def compute_tile_metrics(
         detection_metric_matching_method=detection_metric_matching_method,
         segmentation_metric_matching_method=segmentation_metric_matching_method,
         count_fp_if_matched_with_fn=count_fp_if_matched_with_fn,
+        metrics_voxel_size=metrics_voxel_size,
     )
 
     extra_info: dict[str, float | int] = {
@@ -318,6 +330,7 @@ def compute_tile_metrics(
 
         contained_target_mask = np.isin(instance_segmentation_target, selected_instance_ids)
         contained_metrics = _compute_metrics_for_tile(
+            tile_xyz[contained_target_mask],
             instance_segmentation_prediction[contained_target_mask],
             instance_segmentation_target[contained_target_mask],
             invalid_instance_id=invalid_instance_id,
@@ -325,6 +338,7 @@ def compute_tile_metrics(
             detection_metric_matching_method=detection_metric_matching_method,
             segmentation_metric_matching_method=segmentation_metric_matching_method,
             count_fp_if_matched_with_fn=count_fp_if_matched_with_fn,
+            metrics_voxel_size=metrics_voxel_size,
         )
         for metric_name, metric_value in contained_metrics.items():
             metrics[f"contained_only_{metric_name}"] = metric_value
@@ -397,6 +411,7 @@ def evaluate_mask_resolution(
     segmentation_metric_matching_method: str = "for_ai_net_coverage",
     count_fp_if_matched_with_fn: bool = False,
     min_instance_tile_coverage: float | None = None,
+    metrics_voxel_size: float | None = None,
     scene_point_cloud_suffix: str = ".h5",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Evaluate multiple mask-resolution settings across a collection of tiles.
@@ -420,6 +435,7 @@ def evaluate_mask_resolution(
             negatives.
         min_instance_tile_coverage: Optional minimum scene-to-tile coverage used for the
             contained-instance subset metrics.
+        metrics_voxel_size: Optional voxel size used to downsample points before metric computation.
         scene_point_cloud_suffix: File suffix used for scene-level point clouds.
 
     Returns:
@@ -460,6 +476,7 @@ def evaluate_mask_resolution(
                 segmentation_metric_matching_method=segmentation_metric_matching_method,
                 count_fp_if_matched_with_fn=count_fp_if_matched_with_fn,
                 min_instance_tile_coverage=min_instance_tile_coverage,
+                metrics_voxel_size=metrics_voxel_size,
                 **setting,
             )
 
