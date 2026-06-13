@@ -8,7 +8,11 @@ version = "0.1.0"
 description = "Evaluation utilities for PointTreeFormer."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["fire", "pointtorch"]
+dependencies = [
+    "fire",
+    "pointtorch",
+    "scipy"
+]
 
 [project.optional-dependencies]
 dev = ["black"]
