@@ -20,20 +20,16 @@ __all__ = [
 ]
 
 from functools import wraps
-from pathlib import Path
 from typing import Any, Optional
 
 import numpy as np
 import pandas as pd
-from pointtorch import PointCloud
 import pointtorch_dev.dataloading._variable_point_cloud_loader as variable_point_cloud_loader_module
 from pointtorch_dev.dataloading import PanopticSegmentationLoader
 from pointtorch_dev.transforms import TreeMixer
 from scipy.spatial import KDTree
-import torch
 
 from pointtree_former_evaluation.utils import as_numpy
-
 
 _ORIGINAL_WORKER_INIT_FN = variable_point_cloud_loader_module.worker_init_fn
 

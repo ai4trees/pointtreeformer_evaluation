@@ -2,6 +2,7 @@
 
 __all__ = [
     "create_metrics",
+    "compute_folder_metrics",
     "downsample_metric_inputs",
     "filter_target_instances",
     "metric_columns",
@@ -9,10 +10,13 @@ __all__ = [
 ]
 
 
+from pathlib import Path
 from typing import Optional
 
 import numpy as np
+from pointtorch import read
 from pointtorch.operations.numpy import voxel_downsampling
+import torch
 
 from pointtorch_dev.metrics.instance_segmentation import (
     InstanceDetectionF1Score,
@@ -117,6 +121,114 @@ def filter_target_instances(
     filtered_target[np.logical_and(valid_mask, ~keep_mask)] = invalid_instance_id
 
     return filtered_target
+
+
+def _read_prediction(prediction_path: Path) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Read prediction labels and coordinates from a merged point cloud."""
+
+    try:
+        prediction_point_cloud = read(
+            prediction_path,
+            columns=["x", "y", "z", "instance_id", "instance_segmentation_prediction"],
+        )
+        target = prediction_point_cloud["instance_id"].to_numpy(dtype=np.int64)
+        prediction = prediction_point_cloud["instance_segmentation_prediction"].to_numpy(dtype=np.int64)
+    except KeyError:
+        prediction_point_cloud = read(
+            prediction_path,
+            columns=["x", "y", "z", "instance_id", "instance_id_prediction"],
+        )
+        target = prediction_point_cloud["instance_id"].to_numpy(dtype=np.int64)
+        prediction = prediction_point_cloud["instance_id_prediction"].to_numpy(dtype=np.int64)
+
+    return prediction_point_cloud.xyz(), target, prediction
+
+
+def compute_folder_metrics(
+    merged_point_cloud_folder: Path,
+    invalid_instance_id: int,
+    unlabeled_instance_id: Optional[int] = None,
+    detection_metric_matching_method: str = "panoptic_segmentation",
+    segmentation_metric_matching_method: str = "for_ai_net_coverage",
+    count_fp_if_matched_with_fn: bool = False,
+    min_tree_height: Optional[float] = None,
+    min_tree_width: Optional[float] = None,
+    metrics_voxel_size: Optional[float] = None,
+) -> dict[str, float]:
+    """Compute global instance detection and segmentation metrics for one merged-point-cloud folder."""
+
+    metric_collection = create_metrics(
+        invalid_instance_id=invalid_instance_id,
+        unlabeled_instance_id=unlabeled_instance_id,
+        detection_metric_matching_method=detection_metric_matching_method,
+        segmentation_metric_matching_method=segmentation_metric_matching_method,
+        count_fp_if_matched_with_fn=count_fp_if_matched_with_fn,
+    )
+    compute_large_tree_metrics = False
+
+    large_tree_metric_collection = None
+    if min_tree_height is not None and min_tree_width is not None:
+        compute_large_tree_metrics = True
+        large_tree_metric_collection = create_metrics(
+            invalid_instance_id=invalid_instance_id,
+            unlabeled_instance_id=unlabeled_instance_id,
+            detection_metric_matching_method=detection_metric_matching_method,
+            segmentation_metric_matching_method=segmentation_metric_matching_method,
+            count_fp_if_matched_with_fn=count_fp_if_matched_with_fn,
+            prefix="large_trees_only_",
+        )
+
+    prediction_paths = sorted(path for path in merged_point_cloud_folder.iterdir() if path.is_file())
+    if len(prediction_paths) == 0:
+        raise ValueError(f"No merged point clouds found in {merged_point_cloud_folder}.")
+
+    for prediction_path in prediction_paths:
+        xyz, target, prediction = _read_prediction(prediction_path)
+
+        large_tree_instance_ids = None
+        if compute_large_tree_metrics:
+            large_tree_instance_ids = select_target_instance_ids_by_size(
+                xyz,
+                target,
+                invalid_instance_id=invalid_instance_id,
+                unlabeled_instance_id=unlabeled_instance_id,
+                min_tree_height=min_tree_height,
+                min_tree_width=min_tree_width,
+            )
+
+        if metrics_voxel_size is not None:
+            prediction, target = downsample_metric_inputs(
+                xyz,
+                prediction,
+                target,
+                metrics_voxel_size=metrics_voxel_size,
+            )
+        metric_collection.update(torch.from_numpy(prediction), torch.from_numpy(target), reduce=True)
+
+        if compute_large_tree_metrics:
+            large_tree_target = filter_target_instances(
+                target,
+                large_tree_instance_ids,
+                invalid_instance_id=invalid_instance_id,
+                unlabeled_instance_id=unlabeled_instance_id,
+            )
+            large_tree_metric_collection.update(
+                torch.from_numpy(prediction),
+                torch.from_numpy(large_tree_target),
+                reduce=True,
+            )
+
+    metrics = {
+        metric_name: float(metric_value.item()) for metric_name, metric_value in metric_collection.compute().items()
+    }
+    if compute_large_tree_metrics:
+        metrics.update(
+            {
+                metric_name: float(metric_value.item())
+                for metric_name, metric_value in large_tree_metric_collection.compute().items()
+            }
+        )
+    return metrics
 
 
 def create_metrics(

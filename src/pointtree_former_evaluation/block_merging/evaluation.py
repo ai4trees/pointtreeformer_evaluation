@@ -69,11 +69,11 @@ def _metrics_cache_name(
         voxel_size_str = str(int(metrics_voxel_size * 100))
         suffixes.append(f"voxel_size_{voxel_size_str}_cm")
     if min_tree_height is not None:
-        min_tree_height_str = str(int(min_tree_height * 100))
-        suffixes.append(f"min_tree_height_{min_tree_height_str}_cm")
+        min_tree_height_str = str(int(min_tree_height))
+        suffixes.append(f"tree_height_{min_tree_height_str}_m")
     if min_tree_width is not None:
-        min_tree_width_str = str(int(min_tree_width * 100))
-        suffixes.append(f"min_tree_width_{min_tree_width_str}_cm")
+        min_tree_width_str = str(int(min_tree_width))
+        suffixes.append(f"tree_width_{min_tree_width_str}_m")
 
     if not suffixes:
         return stem
@@ -372,6 +372,7 @@ def merge_tiles_for_scene_point_cloud(
     invalid_instance_id: int,
     scene_point_cloud_invalid_instance_id: int = 0,
     scene_point_cloud_unlabeled_instance_id: Optional[int] = None,
+    intermediate_results_dir: Optional[Union[str, Path]] = None,
 ) -> tuple[np.ndarray, Any, np.ndarray]:
     """
     Merge the tiles for one scene-level point cloud into one instance prediction.
@@ -409,6 +410,9 @@ def merge_tiles_for_scene_point_cloud(
         2. The loaded scene-level point cloud object used as the output template.
         3. Boolean mask indicating which full-cloud points lie in any tile overlap region.
     """
+    if intermediate_results_dir is not None:
+        intermediate_results_dir = intermediate_results_dir
+        intermediate_results_dir.mkdir(exist_ok=True, parents=True)
 
     if crop_tiles_to_width and buffer_width is None:
         raise ValueError("'buffer_width' must be specified when 'crop_tiles_to_width' is enabled.")
@@ -441,7 +445,7 @@ def merge_tiles_for_scene_point_cloud(
     tile_centers = load_tile_centers(tile_paths)
     neighbor_presence_per_tile = _neighbor_presence_per_tile(tile_centers, tile_stride=tile_stride)
 
-    for tile_path in tile_paths:
+    for idx, tile_path in enumerate(tile_paths):
         tile = read(tile_path)
         full_resolution_tile = read(get_full_resolution_tile_path(tile_path))
         if crop_tiles_to_width:
@@ -508,6 +512,16 @@ def merge_tiles_for_scene_point_cloud(
             if key in tile.columns:
                 tile_dict[key] = tile[key].to_numpy()
 
+        tile_point_cloud = tile.copy()
+
+        for key in ["is_in_center", "is_in_buffer", "is_in_overlap"]:
+            tile_point_cloud[key] = tile_dict[key]
+
+        if intermediate_results_dir is not None:
+            intermediate_results_dir = Path(intermediate_results_dir)
+
+            tile_point_cloud.to(intermediate_results_dir / f"tile_{idx}.ply")
+
         merger.merge_tiles(
             "instance_segmentation",
             merged_instance_ids,
@@ -515,6 +529,11 @@ def merge_tiles_for_scene_point_cloud(
             extra_state_arrays=extra_state_arrays,
         )
         has_prediction[point_indices] = True
+
+        if intermediate_results_dir is not None:
+            merged_point_cloud = scene_point_cloud.iloc[selected_scene_point_indices[has_prediction]].copy()
+            merged_point_cloud["instance_id_prediction"] = merged_instance_ids[has_prediction]
+            merged_point_cloud.to(intermediate_results_dir / f"merged_{idx}.ply")
 
     merged_instance_ids = filter_small_instances(
         merged_instance_ids,
@@ -528,7 +547,7 @@ def merge_tiles_for_scene_point_cloud(
         invalid_instance_id=invalid_instance_id,
     )
 
-    return full_resolution_prediction, scene_point_cloud, is_in_overlap
+    return full_resolution_prediction, scene_point_cloud, is_in_overlap, merged_instance_ids
 
 
 def _get_instances_in_overlap(
@@ -985,8 +1004,7 @@ def compute_metrics_from_merged_outputs(
             for column in [
                 *evaluation_metric_columns(),
                 *_overlap_only_metric_columns(),
-                *(f"large_tree_only_{metric_name}" for metric_name in evaluation_metric_columns()),
-                *(f"overlap_only_large_tree_only_{metric_name}" for metric_name in evaluation_metric_columns()),
+                *(f"large_trees_only_{metric_name}" for metric_name in evaluation_metric_columns()),
             ]
             if column in per_input_metrics.columns
         ],
@@ -1026,7 +1044,7 @@ def evaluate_tile_merging_sweep(
     min_tree_height: Optional[float] = None,
     min_tree_width: Optional[float] = None,
     recompute_metrics_only: bool = False,
-    num_parallel_runs: int = 1,
+    num_parallel_runs: int = 16,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
     """
     Evaluate multiple tile-merger configurations across one or more tile-input folders.
@@ -1142,26 +1160,38 @@ def evaluate_tile_merging_sweep(
                 if output_path.exists():
                     continue
 
-                prediction, scene_point_cloud, is_in_overlap = merge_tiles_for_scene_point_cloud(
-                    tile_folder=tile_folder,
-                    merger=merger,
-                    scene_point_cloud_folder=scene_point_cloud_folder,
-                    target_file_suffix=target_file_suffix,
-                    scene_point_cloud_instance_target_column=scene_point_cloud_instance_target_column,
-                    instance_prediction_column=instance_prediction_column,
-                    tile_instance_target_column=tile_instance_target_column,
-                    tile_indices_column=tile_indices_column,
-                    full_resolution_tile_indices_column=full_resolution_tile_indices_column,
-                    tile_width=task["tile_width"],
-                    crop_tiles_to_width=crop_tiles_to_width,
-                    tile_stride=task["tile_stride"],
-                    buffer_width=buffer_width,
-                    minimum_instance_size=task["tile_merger_config"].get("minimum_instance_size"),
-                    invalid_instance_id=invalid_instance_id,
-                    scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
-                    scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+                intermediate_results_dir = output_path.parent / output_path.stem
+
+                prediction, scene_point_cloud, is_in_overlap, downsampled_prediction = (
+                    merge_tiles_for_scene_point_cloud(
+                        tile_folder=tile_folder,
+                        merger=merger,
+                        scene_point_cloud_folder=scene_point_cloud_folder,
+                        target_file_suffix=target_file_suffix,
+                        scene_point_cloud_instance_target_column=scene_point_cloud_instance_target_column,
+                        instance_prediction_column=instance_prediction_column,
+                        tile_instance_target_column=tile_instance_target_column,
+                        tile_indices_column=tile_indices_column,
+                        full_resolution_tile_indices_column=full_resolution_tile_indices_column,
+                        tile_width=task["tile_width"],
+                        crop_tiles_to_width=crop_tiles_to_width,
+                        tile_stride=task["tile_stride"],
+                        buffer_width=buffer_width,
+                        minimum_instance_size=task["tile_merger_config"].get("minimum_instance_size"),
+                        invalid_instance_id=invalid_instance_id,
+                        scene_point_cloud_invalid_instance_id=scene_point_cloud_invalid_instance_id,
+                        scene_point_cloud_unlabeled_instance_id=scene_point_cloud_unlabeled_instance_id,
+                        intermediate_results_dir=intermediate_results_dir,
+                    )
                 )
                 save_merged_point_cloud(scene_point_cloud, prediction, is_in_overlap, output_path)
+                is_in_downsampled = scene_point_cloud["is_in_downsampled"].to_numpy()
+                save_merged_point_cloud(
+                    scene_point_cloud[is_in_downsampled],
+                    downsampled_prediction,
+                    np.ones(len(downsampled_prediction), dtype=bool),
+                    output_path.parent / f"{output_path.stem}_downsampled.ply",
+                )
 
             with merge_progress_lock:
                 completed_merge_tasks += 1
