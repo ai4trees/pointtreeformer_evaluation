@@ -1,6 +1,6 @@
 # Evaluation code for PointTreeFormer
 
-Evaluation and ablation code for PointTreeFormer, a model for instance segmentation of trees in point clouds. The repository contains a small Python package with reusable evaluation utilities and the Jupyter notebooks used to run the individual experiments.
+Evaluation and ablation code for [PointTreeFormer](https://github.com/ai4trees/pointtreeformer), a model for instance segmentation of trees in point clouds. The repository contains a small Python package with reusable evaluation utilities and the Jupyter notebooks used to run the individual experiments.
 
 ## Installation
 
