@@ -10,8 +10,11 @@ readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
     "fire",
+    "pandas",
     "pointtorch",
-    "scipy"
+    "pointtree",
+    "scipy",
+    "torchmetrics"
 ]
 
 [project.optional-dependencies]
