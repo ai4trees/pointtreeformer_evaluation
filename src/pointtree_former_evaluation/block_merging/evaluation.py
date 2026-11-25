@@ -441,6 +441,7 @@ def merge_tiles_for_scene_point_cloud(
     extra_state_arrays = {
         key: np.zeros(len(selected_scene_point_indices), dtype=np.float32) for key in merger.additional_state_arrays()
     }
+    extra_state_dicts: dict[str, dict[str, Any]] = {key: {} for key in merger.additional_state_dicts()}
     tile_paths = get_tile_paths(tile_folder)
     tile_centers = load_tile_centers(tile_paths)
     neighbor_presence_per_tile = _neighbor_presence_per_tile(tile_centers, tile_stride=tile_stride)
@@ -527,6 +528,7 @@ def merge_tiles_for_scene_point_cloud(
             merged_instance_ids,
             tile_dict,
             extra_state_arrays=extra_state_arrays,
+            extra_state_dicts=extra_state_dicts,
         )
         has_prediction[point_indices] = True
 
@@ -1026,6 +1028,7 @@ def evaluate_tile_merging_sweep(
     scene_point_cloud_folder: Union[str, Path],
     merged_output_folder: Union[str, Path],
     metrics_output_folder: Optional[Union[str, Path]] = None,
+    downsampled_output_folder: Optional[Union[str, Path]] = None,
     merged_output_format: str = "laz",
     target_file_suffix: str = ".ply",
     instance_prediction_column: str = "instance_segmentation",
@@ -1060,6 +1063,10 @@ def evaluate_tile_merging_sweep(
         scene_point_cloud_folder: Folder containing the untiled scene-level point clouds.
         merged_output_folder: Folder where merged outputs are stored or written.
         metrics_output_folder: Optional folder where the resulting metric CSV files are written.
+        downsampled_output_folder: Optional folder for the merged prediction on the downsampled points
+            (:code:`<point cloud>_downsampled.ply`) and the per-tile intermediate results. It uses the same
+            :code:`<tile input>/<config>` structure as :code:`merged_output_folder`. If :code:`None`, neither is
+            written.
         merged_output_format: File extension used for saved merged outputs.
         target_file_suffix: Preferred suffix of target point cloud files.
         instance_prediction_column: Prediction column to read from tile files before merging.
@@ -1092,6 +1099,8 @@ def evaluate_tile_merging_sweep(
     """
 
     merged_output_folder = Path(merged_output_folder)
+    if downsampled_output_folder is not None:
+        downsampled_output_folder = Path(downsampled_output_folder)
     scene_point_cloud_folder = Path(scene_point_cloud_folder)
     input_configs = build_input_configs(tile_input_folders, tile_width=tile_width, tile_stride=tile_stride)
 
@@ -1160,7 +1169,19 @@ def evaluate_tile_merging_sweep(
                 if output_path.exists():
                     continue
 
-                intermediate_results_dir = output_path.parent / output_path.stem
+                downsampled_scene_output_path = None
+                intermediate_results_dir = None
+                if downsampled_output_folder is not None:
+                    downsampled_scene_output_path = merged_output_path(
+                        merged_output_folder=downsampled_output_folder,
+                        tile_input_name=task["tile_input_name"],
+                        config_name=config_name,
+                        point_cloud_id=tile_folder.stem,
+                        merged_output_format=merged_output_format,
+                    )
+                    intermediate_results_dir = (
+                        downsampled_scene_output_path.parent / downsampled_scene_output_path.stem
+                    )
 
                 prediction, scene_point_cloud, is_in_overlap, downsampled_prediction = (
                     merge_tiles_for_scene_point_cloud(
@@ -1185,13 +1206,14 @@ def evaluate_tile_merging_sweep(
                     )
                 )
                 save_merged_point_cloud(scene_point_cloud, prediction, is_in_overlap, output_path)
-                is_in_downsampled = scene_point_cloud["is_in_downsampled"].to_numpy()
-                save_merged_point_cloud(
-                    scene_point_cloud[is_in_downsampled],
-                    downsampled_prediction,
-                    np.ones(len(downsampled_prediction), dtype=bool),
-                    output_path.parent / f"{output_path.stem}_downsampled.ply",
-                )
+                if downsampled_scene_output_path is not None:
+                    is_in_downsampled = scene_point_cloud["is_in_downsampled"].to_numpy()
+                    save_merged_point_cloud(
+                        scene_point_cloud[is_in_downsampled],
+                        downsampled_prediction,
+                        np.ones(len(downsampled_prediction), dtype=bool),
+                        downsampled_scene_output_path.parent / f"{downsampled_scene_output_path.stem}_downsampled.ply",
+                    )
 
             with merge_progress_lock:
                 completed_merge_tasks += 1
