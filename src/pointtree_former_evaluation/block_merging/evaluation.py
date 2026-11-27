@@ -1179,9 +1179,7 @@ def evaluate_tile_merging_sweep(
                         point_cloud_id=tile_folder.stem,
                         merged_output_format=merged_output_format,
                     )
-                    intermediate_results_dir = (
-                        downsampled_scene_output_path.parent / downsampled_scene_output_path.stem
-                    )
+                    intermediate_results_dir = downsampled_scene_output_path.parent / downsampled_scene_output_path.stem
 
                 prediction, scene_point_cloud, is_in_overlap, downsampled_prediction = (
                     merge_tiles_for_scene_point_cloud(
